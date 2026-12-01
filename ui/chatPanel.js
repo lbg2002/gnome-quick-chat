@@ -20,6 +20,27 @@ import {H, V, createStButton, createWrapLabel} from './tracePanel.js';
 
 export {DEFAULT_QUICK_PROMPTS};
 
+export function usesLightTheme(interfaceSettings) {
+    try {
+        const scheme = interfaceSettings?.get_string('color-scheme') || '';
+        const gtkTheme = (interfaceSettings?.get_string('gtk-theme') || '').toLowerCase();
+        return scheme === 'prefer-light' || (scheme === 'default' && gtkTheme.includes('light'));
+    } catch (_) {
+        return false;
+    }
+}
+
+// ClutterText filters input-method events in its default key handler.
+export function connectEntryShortcuts(text, handler) {
+    let composing = false;
+    text.connect('event', (_, event) => {
+        if (event.type() === Clutter.EventType.IM_PREEDIT) composing = Boolean(event.get_im_text());
+        return Clutter.EVENT_PROPAGATE;
+    });
+    text.connect('key-focus-out', () => { composing = false; });
+    text.connect('key-press-event', (_, event) => composing ? Clutter.EVENT_PROPAGATE : handler(event));
+}
+
 /**
  * Encapsulates Quick Chat's GNOME Shell St widget hierarchy, tab switching, status header,
  * lightweight session recovery menu, context attachment chips, `/` slash command bar,
@@ -83,6 +104,8 @@ export class ChatPanelView {
         this._scheduleTimeout = scheduleTimeout;
         this._scheduleIdle = scheduleIdle;
         this._clearTimer = clearTimer;
+        this._prependScrollTimerId = 0;
+        this._historyMountGen = 0;
         this._easeActor = easeActor;
 
         this._onSelectTab = onSelectTab;
@@ -155,13 +178,17 @@ export class ChatPanelView {
         this._attachmentBar = null;
         this._slashMenuBox = null;
         this._slashMatches = [];
+        this._slashItemButtons = [];
         this._slashSelectedIndex = 0;
+        this._cachedQuickPromptsRaw = null;
+        this._cachedQuickPrompts = [];
         this._suppressEntryChange = false;
 
         this._vadjValueSig = 0;
         this._vadjUpperSig = 0;
         this._scrollAllocSig = 0;
         this._lastMessagesWidth = 0;
+        this._pendingWidthUpdates = new Map();
         this._approvalScroll = null;
         this._approvalAllocSig = 0;
         this._lastApprovalWidth = 0;
@@ -174,6 +201,8 @@ export class ChatPanelView {
         this.lastStatusText = '';
         this.lastAiBadgeState = '';
         this.hasPendingBackgroundRender = false;
+        this._pendingFullRerender = false;
+        this._resumeScrollBottom = false;
         this.hasUnreadBackgroundReply = false;
     }
 
@@ -185,16 +214,27 @@ export class ChatPanelView {
         return Boolean(this._sessionMenuBox?.visible);
     }
 
+    get isFileAttachBarOpen() {
+        return Boolean(this._fileAttachBar?.visible);
+    }
+
     get isSlashMenuOpen() {
         return Boolean(this._slashMenuBox?.visible && this._slashMatches.length > 0);
     }
 
     build() {
+        this._lastMessagesWidth = this._lastApprovalWidth = 0;
         this.wrapper = new St.BoxLayout({
             orientation: V,
             style_class: 'qc-wrapper',
             x_expand: true,
             y_expand: true,
+        });
+        this.wrapper.connect('destroy', () => {
+            this._cancelPrependScrollTimer();
+            this.cancelPendingWidthUpdates();
+            this._slashItemButtons = [];
+            this._lastMessagesWidth = this._lastApprovalWidth = null;
         });
 
         this._buildTopTabs();
@@ -341,7 +381,12 @@ export class ChatPanelView {
             style_class: 'qc-status-dot',
             y_align: Clutter.ActorAlign.CENTER,
         });
-        statusBox.add_child(this._statusDot);
+        const statusDot = this._statusDot;
+        statusDot.connect('notify::mapped', () => this.syncStatusPulse());
+        statusDot.connect('destroy', () => {
+            if (this._statusDot === statusDot) this._statusDot = null;
+        });
+        statusBox.add_child(statusDot);
         this._status = createWrapLabel('未连接', 'qc-status');
         this._status.x_expand = true;
         this._status.x_align = Clutter.ActorAlign.FILL;
@@ -477,6 +522,7 @@ export class ChatPanelView {
             x_expand: true,
         });
         this.scroll.set_child(this.messagesBox);
+        this._watchWidthActors(this.scroll, this.messagesBox, '_lastMessagesWidth');
         this._scrollAllocSig = this.scroll.connect('notify::allocation', () => this._syncMessagesWidth());
         scrollStack.add_child(this.scroll);
 
@@ -508,7 +554,7 @@ export class ChatPanelView {
         scrollStack.add_child(this._jumpBottomBtn);
         this.chatBox.add_child(scrollStack);
 
-        const vadj = this.scroll.vadjustment;
+        const vadj = this._scrollAdjustment = this.scroll.vadjustment;
         if (vadj) {
             this._vadjValueSig = vadj.connect('notify::value', () => this._onScrollChanged());
             this._vadjUpperSig = vadj.connect('notify::upper', () => this._onScrollChanged());
@@ -524,6 +570,7 @@ export class ChatPanelView {
         this.approvalSlot = new St.BoxLayout({orientation: V, x_expand: true});
         const approvalScroll = new St.ScrollView({
             style_class: 'qc-approval-scroll',
+            visible: false,
             x_expand: true,
             overlay_scrollbars: true,
             hscrollbar_policy: St.PolicyType.NEVER,
@@ -531,6 +578,7 @@ export class ChatPanelView {
         });
         this._approvalScroll = approvalScroll;
         approvalScroll.set_child(this.approvalSlot);
+        this._watchWidthActors(approvalScroll, this.approvalSlot, '_lastApprovalWidth');
         this._approvalAllocSig = approvalScroll.connect('notify::allocation', () => this._syncApprovalWidth());
         this.chatBox.add_child(approvalScroll);
         const inputRow = new St.BoxLayout({
@@ -552,7 +600,7 @@ export class ChatPanelView {
             }
             this._onSend();
         });
-        this.entry.clutter_text.connect('key-press-event', (_, event) => this._onEntryKeyPress(event));
+        connectEntryShortcuts(this.entry.clutter_text, event => this._onEntryKeyPress(event));
         this._entryTextChangedSig = this.entry.clutter_text.connect('text-changed', () => {
             if (this._suppressEntryChange) return;
             const current = this.entry?.get_text() || '';
@@ -665,6 +713,11 @@ export class ChatPanelView {
             const p = this._filePathEntry.get_text().trim();
             if (p) this._onAttachPathSubmit?.(p, {preferPathOnly: false});
         });
+        connectEntryShortcuts(this._filePathEntry.clutter_text, event =>
+            event.get_key_symbol() === Clutter.KEY_Escape
+                ? this._onEntryKeyPress(event)
+                : Clutter.EVENT_PROPAGATE
+        );
         this._fileAttachBar.add_child(this._filePathEntry);
         const fileAttachActions = new St.BoxLayout({
             orientation: H,
@@ -714,6 +767,11 @@ export class ChatPanelView {
             x_expand: true,
             visible: false,
         });
+        this._slashMenuBox.connect('destroy', () => {
+            this._slashItemButtons = [];
+            this._slashMatches = [];
+            this._slashMenuBox = null;
+        });
         this.chatBox.add_child(this._slashMenuBox);
     }
 
@@ -743,8 +801,16 @@ export class ChatPanelView {
 
     refreshSlashMenuForText(rawText, {forceOpen = false} = {}) {
         if (!this._slashMenuBox) return;
-        const customPrompts = parseQuickPromptsConfig(this._getSettingString('quick-prompts-json', ''));
-        const matched = matchSlashCommands(rawText, customPrompts, {forceOpen});
+        if (!forceOpen && !String(rawText || '').trimStart().startsWith('/')) {
+            if (this.isSlashMenuOpen) this.closeSlashMenu();
+            return;
+        }
+        const configured = this._getSettingString('quick-prompts-json', '');
+        if (configured !== this._cachedQuickPromptsRaw) {
+            this._cachedQuickPrompts = parseQuickPromptsConfig(configured);
+            this._cachedQuickPromptsRaw = configured;
+        }
+        const matched = matchSlashCommands(rawText, this._cachedQuickPrompts, {forceOpen});
         if (!matched.active || matched.matches.length === 0) {
             this.closeSlashMenu();
             return;
@@ -758,6 +824,7 @@ export class ChatPanelView {
 
     _renderSlashMenuItems() {
         if (!this._slashMenuBox) return;
+        this._slashItemButtons = [];
         this._slashMenuBox.destroy_all_children();
         if (!this._slashMatches.length) {
             this._slashMenuBox.visible = false;
@@ -783,6 +850,11 @@ export class ChatPanelView {
                 cls,
                 cmd.label
             );
+            const index = this._slashItemButtons.length;
+            this._slashItemButtons.push(btn);
+            btn.connect('destroy', () => {
+                if (this._slashItemButtons[index] === btn) this._slashItemButtons[index] = null;
+            });
             this._slashMenuBox.add_child(btn);
         });
         this._slashMenuBox.visible = true;
@@ -791,8 +863,13 @@ export class ChatPanelView {
     moveSlashSelection(delta) {
         if (!this.isSlashMenuOpen) return false;
         const len = this._slashMatches.length;
-        this._slashSelectedIndex = (this._slashSelectedIndex + delta + len) % len;
-        this._renderSlashMenuItems();
+        const oldIndex = this._slashSelectedIndex;
+        const nextIndex = ((oldIndex + delta) % len + len) % len;
+        if (nextIndex !== oldIndex) {
+            this._slashItemButtons[oldIndex]?.remove_style_class_name('qc-slash-item-active');
+            this._slashItemButtons[nextIndex]?.add_style_class_name('qc-slash-item-active');
+            this._slashSelectedIndex = nextIndex;
+        }
         return true;
     }
 
@@ -809,6 +886,7 @@ export class ChatPanelView {
 
     closeSlashMenu() {
         this._slashMatches = [];
+        this._slashItemButtons = [];
         this._slashSelectedIndex = 0;
         if (this._slashMenuBox) {
             this._slashMenuBox.visible = false;
@@ -994,6 +1072,7 @@ export class ChatPanelView {
         archivedCount = 0,
         previousSessionId = '',
         previousPreview = '',
+        recentSessions = [],
         cleanupPlan = null,
         saveWarning = '',
         canUndoLastRewind = false,
@@ -1112,6 +1191,7 @@ export class ChatPanelView {
                         archivedCount,
                         previousSessionId,
                         previousPreview,
+                        recentSessions,
                         cleanupPlan,
                         saveWarning,
                         canUndoLastRewind,
@@ -1151,6 +1231,7 @@ export class ChatPanelView {
                         archivedCount,
                         previousSessionId,
                         previousPreview,
+                        recentSessions,
                         cleanupPlan,
                         saveWarning,
                         canUndoLastRewind,
@@ -1163,6 +1244,53 @@ export class ChatPanelView {
         }
 
         this._sessionMenuBox.add_child(actionsCol);
+        if (recentSessions.length) {
+            const recent = new St.BoxLayout({
+                orientation: V, x_expand: true, style_class: 'qc-recent-sessions',
+            });
+            recent.add_child(createWrapLabel('最近会话', 'qc-mini-label'));
+            const busy = Boolean(this._isBusy?.());
+            const today = new Date().toDateString();
+            const twoDigits = value => String(value).padStart(2, '0');
+            for (const session of recentSessions.slice(0, 5)) {
+                const preview = String(session.preview || '').replace(/\s+/g, ' ').trim() || '会话';
+                const date = new Date(session.updatedAt);
+                let metadata = `${session.messageCount} 条`;
+                if (session.updatedAt > 0 && Number.isFinite(date.getTime())) {
+                    const timestamp = date.toDateString() === today
+                        ? `${twoDigits(date.getHours())}:${twoDigits(date.getMinutes())}`
+                        : `${twoDigits(date.getMonth() + 1)}-${twoDigits(date.getDate())}`;
+                    metadata += ` · ${timestamp}`;
+                }
+                const row = new St.BoxLayout({orientation: H, x_expand: true});
+                const title = new St.Label({
+                    text: preview, x_expand: true, x_align: Clutter.ActorAlign.FILL,
+                    clip_to_allocation: true, style_class: 'qc-recent-session-title',
+                    y_align: Clutter.ActorAlign.CENTER,
+                });
+                title.clutter_text.single_line_mode = true;
+                title.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+                row.add_child(title);
+                row.add_child(new St.Label({
+                    text: metadata, style_class: 'qc-recent-session-meta',
+                    x_align: Clutter.ActorAlign.END, y_align: Clutter.ActorAlign.CENTER,
+                }));
+                const button = new St.Button({
+                    child: row, x_expand: true, style_class: 'qc-recent-session-btn',
+                    reactive: !busy, can_focus: !busy, track_hover: true,
+                    accessible_name: `${preview}，${metadata}`,
+                });
+                if (busy) button.add_style_pseudo_class('insensitive');
+                button.connect('clicked', () => {
+                    if (this._isBusy?.()) return;
+                    this.toggleSessionMenu(false);
+                    this._onRestorePreviousSession?.(session.sessionId);
+                });
+                recent.add_child(button);
+            }
+            this._sessionMenuBox.add_child(recent);
+        }
+
 
         const expiredCount = cleanupPlan?.candidatesToDelete?.length || 0;
         if (expiredCount > 0) {
@@ -1250,40 +1378,73 @@ export class ChatPanelView {
 
     syncThemeStyle(interfaceSettings) {
         if (!this.wrapper) return;
-        let isLight = false;
-        try {
-            const scheme = interfaceSettings?.get_string('color-scheme') || '';
-            const gtkTheme = (interfaceSettings?.get_string('gtk-theme') || '').toLowerCase();
-            if (scheme === 'prefer-light' || (scheme === 'default' && gtkTheme.includes('light'))) {
-                isLight = true;
-            }
-        } catch (_) {}
+        const isLight = usesLightTheme(interfaceSettings);
         for (const actor of [this.wrapper, this.tabs]) {
             if (isLight) actor?.add_style_class_name('qc-light');
             else actor?.remove_style_class_name('qc-light');
         }
     }
 
+    _watchWidthActors(scroll, child, key) {
+        const invalidate = () => {
+            const pending = this._pendingWidthUpdates.get(key);
+            if (pending) this._clearTimer(pending.id);
+            this._pendingWidthUpdates.delete(key);
+            this[key] = null;
+        };
+        scroll.connect('destroy', invalidate);
+        child.connect('destroy', invalidate);
+    }
+
+    cancelPendingWidthUpdates() {
+        for (const {id} of this._pendingWidthUpdates.values()) this._clearTimer(id);
+        this._pendingWidthUpdates.clear();
+    }
+
     _syncScrollChildWidth(scrollActor, childActor, lastWidthKey) {
-        if (!scrollActor || !childActor) return;
-        let w = 0;
+        if (!scrollActor || !childActor || this[lastWidthKey] === null) return;
+        let width;
         try {
             const box = scrollActor.get_allocation_box();
-            w = Math.floor(box.x2 - box.x1);
+            width = Math.floor(box.x2 - box.x1);
         } catch (_) {
             return;
         }
-        if (w > 100 && w !== this[lastWidthKey]) {
-            this[lastWidthKey] = w;
-            childActor.set_width(w);
+
+        const pending = this._pendingWidthUpdates.get(lastWidthKey);
+        if (pending) {
+            pending.width = width;
+            return;
         }
+        if (width <= 100 || Math.abs(width - this[lastWidthKey]) <= 1) return;
+
+        const update = {width, id: 0};
+        update.id = this._scheduleIdle(() => {
+            if (this._pendingWidthUpdates.get(lastWidthKey) !== update) return;
+            this._pendingWidthUpdates.delete(lastWidthKey);
+            const w = update.width;
+            if (w > 100 && Math.abs(w - this[lastWidthKey]) > 1) {
+                this[lastWidthKey] = w;
+                childActor.set_width(w);
+            }
+        });
+        if (update.id) this._pendingWidthUpdates.set(lastWidthKey, update);
     }
 
     _syncMessagesWidth() {
         this._syncScrollChildWidth(this.scroll, this.messagesBox, '_lastMessagesWidth');
     }
 
+    syncApprovalScrollVisibility() {
+        if (!this._approvalScroll || !this.approvalSlot) return;
+        const visible = this.approvalSlot.get_children().some(child => child.visible);
+        if (this._approvalScroll.visible === visible) return;
+        this._approvalScroll.visible = visible;
+        if (visible) this._syncApprovalWidth();
+    }
+
     _syncApprovalWidth() {
+        if (!this._approvalScroll?.visible) return;
         this._syncScrollChildWidth(this._approvalScroll, this.approvalSlot, '_lastApprovalWidth');
     }
 
@@ -1295,10 +1456,10 @@ export class ChatPanelView {
         this.chatBox.set_width(shared ? -1 : Math.max(300, width - 16));
         this.scroll.set_height(shared ? -1 : height);
         const initialInnerWidth = Math.max(240, width - 24);
-        if (!this._lastMessagesWidth && this.messagesBox) {
+        if (this._lastMessagesWidth === 0 && this.messagesBox) {
             this.messagesBox.set_width(initialInnerWidth);
         }
-        if (!this._lastApprovalWidth && this.approvalSlot) {
+        if (this._lastApprovalWidth === 0 && this.approvalSlot) {
             this.approvalSlot.set_width(initialInnerWidth);
         }
     }
@@ -1377,8 +1538,6 @@ export class ChatPanelView {
         this._statusDot.remove_style_class_name('qc-dot-ready');
         this._statusDot.remove_style_class_name('qc-dot-busy');
         this._statusDot.remove_style_class_name('qc-dot-error');
-        try { this._statusDot.remove_all_transitions(); } catch (_) {}
-        this._statusDot.opacity = 255;
 
         if (state === 'ready') {
             this._statusDot.add_style_class_name('qc-dot-ready');
@@ -1386,31 +1545,78 @@ export class ChatPanelView {
         } else if (state === 'busy') {
             this._statusDot.add_style_class_name('qc-dot-busy');
             if (this._reconnectButton) this._reconnectButton.visible = false;
-            if (this._isAnimEnabled()) {
-                this._easeActor(this._statusDot, {
-                    opacity: 90,
-                    duration: 680,
-                    mode: Clutter.AnimationMode.EASE_IN_OUT_SINE,
-                    repeatCount: -1,
-                    autoReverse: true,
-                });
-            }
         } else if (state === 'error') {
             this._statusDot.add_style_class_name('qc-dot-error');
             if (this._reconnectButton) this._reconnectButton.visible = true;
         } else {
             if (this._reconnectButton) this._reconnectButton.visible = true;
         }
+        this.syncStatusPulse();
+    }
+
+    syncStatusPulse({visible = this._isChatVisible()} = {}) {
+        const dot = this._statusDot;
+        if (!dot) return;
+        try {
+            if (!visible || dot.mapped === false || !this._isChatVisible() || this.lastStatusState !== 'busy' || !this._isAnimEnabled()) {
+                dot.remove_all_transitions();
+                dot.opacity = 255;
+            } else if (!dot.get_transition('opacity')) {
+                this._easeActor(dot, {
+                    opacity: 90,
+                    duration: 680,
+                    mode: Clutter.AnimationMode.EASE_IN_OUT_SINE,
+                    repeatCount: -1,
+                    autoReverse: true,
+                });
+                // Shell can resolve ease instantly when animations are inhibited.
+                if (!dot.get_transition('opacity')) dot.opacity = 255;
+            }
+        } catch (_) {}
+    }
+
+    hideChatWork() {
+        this.syncStatusPulse({visible: false});
+        if (this._scrollIdleId) {
+            this._clearTimer(this._scrollIdleId);
+            this._resumeScrollBottom = true;
+        }
+        this._scrollIdleId = 0;
+        this._scrollPendingAnimate = false;
+        if (this._programmaticScroll) {
+            this._scrollAnimation = null;
+            try { this.scroll?.vadjustment?.remove_transition?.('value'); } catch (_) {}
+            this._programmaticScroll = false;
+            this._resumeScrollBottom = true;
+        }
+        for (const card of this.mountedCards) {
+            if (!card.renderTimer) continue;
+            this._clearTimer(card.renderTimer);
+            card.renderTimer = 0;
+            this.hasPendingBackgroundRender = true;
+        }
+    }
+
+    markPendingFullRerender() {
+        this._pendingFullRerender = true;
     }
 
     flushPendingBackgroundWork({isAiTabOpenAndVisible = true} = {}) {
+        const visible = isAiTabOpenAndVisible && this._isChatVisible();
+        this.updateAiTabBadge({isAiTabOpenAndVisible: visible});
+        if (!visible) return;
         this.hasUnreadBackgroundReply = false;
-        this.updateAiTabBadge({isAiTabOpenAndVisible});
-        if (!this.hasPendingBackgroundRender) return;
+        const full = this._pendingFullRerender;
+        if (!full && !this.hasPendingBackgroundRender && !this._resumeScrollBottom) return;
+        this._pendingFullRerender = false;
         this.hasPendingBackgroundRender = false;
-        for (const card of this.mountedCards) {
-            if (card.dirty?.text || card.dirty?.thinking || card.dirty?.tools) {
-                card.flushRender?.(true);
+        this._resumeScrollBottom = false;
+        if (full) this.rerenderAllMessages();
+        else {
+            for (const card of this.mountedCards) {
+                if (card.dirty?.text || card.dirty?.thinking || card.dirty?.tools || card.dirty?.toolsUrgent) {
+                    card.flushRender?.(false);
+                }
             }
         }
         this.scrollBottom(false);
@@ -1458,11 +1664,9 @@ export class ChatPanelView {
     }
 
     scrollBottom(force = false, animate = force) {
-        if (!this._isChatVisible() && !force) return;
-        if (force) {
-            this.userScrolledUp = false;
-            this.updateJumpBottomVisibility();
-        }
+        if (force) this.userScrolledUp = false;
+        if (!this._isChatVisible()) return;
+        if (force) this.updateJumpBottomVisibility();
         if (this.userScrolledUp && !force) return;
         if (animate) this._scrollPendingAnimate = true;
         if (this._scrollIdleId) return;
@@ -1471,22 +1675,31 @@ export class ChatPanelView {
             this._scrollIdleId = 0;
             const shouldAnimate = Boolean(this._scrollPendingAnimate && this._isAnimEnabled());
             this._scrollPendingAnimate = false;
+            if (!this._isChatVisible()) return;
             const adj = this.scroll?.vadjustment;
             if (!adj) return;
             const target = Math.max(adj.lower, adj.upper - adj.page_size);
             if (Math.abs(adj.value - target) < 1) return;
             this._programmaticScroll = true;
             if (shouldAnimate && adj.ease) {
+                const animation = {};
+                this._scrollAnimation = animation;
+                const finish = () => {
+                    if (this._scrollAnimation !== animation) return;
+                    this._scrollAnimation = null;
+                    this._programmaticScroll = false;
+                };
                 try {
                     const p = adj.ease(target, {
                         duration: 130,
                         mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-                        onComplete: () => { this._programmaticScroll = false; },
+                        onStopped: finish,
+                        onComplete: finish,
                     });
-                    p?.catch?.(() => { this._programmaticScroll = false; });
+                    p?.catch?.(finish);
                 } catch (_) {
                     adj.value = target;
-                    this._programmaticScroll = false;
+                    finish();
                 }
             } else {
                 adj.value = target;
@@ -1574,6 +1787,7 @@ export class ChatPanelView {
      */
     truncateMessagesFromId(startMessageId, {keepStartMessage = false} = {}) {
         if (!this.historyWindow) return false;
+        this._cancelPrependScrollTimer();
         const {removedCards, truncated, needsRemountWindow} = this.historyWindow.truncateFromMessageId(
             startMessageId,
             {keepStartMessage}
@@ -1582,6 +1796,7 @@ export class ChatPanelView {
         for (const c of removedCards) {
             this._cardFactory.destroyCardActor(c);
         }
+        this.syncApprovalScrollVisibility();
         if (needsRemountWindow) {
             this.restoreLatestHistoryWindow();
         } else {
@@ -1593,26 +1808,12 @@ export class ChatPanelView {
         return true;
     }
 
-    renderInitialHistory(allDetailed, onUserPromptSeen, {externalArchivedCount = 0} = {}) {
-        if (!this.messagesBox || !this.historyWindow) return;
-        this.clearMessages({buildEmpty: false});
-        const normalized = Array.isArray(allDetailed) ? allDetailed : [];
-        for (const msg of normalized) {
-            if (msg.role === 'user' && msg.text) {
-                onUserPromptSeen?.(msg.text);
-            }
-        }
-        const {initialSlice} = this.historyWindow.reset(normalized, {externalArchivedCount});
-        if (!initialSlice.length) {
-            this.buildEmptyState();
-            this.syncHistoryWindowButtons();
-            return;
-        }
-
-        const mounted = initialSlice.map(msg => this.addMessage(msg.role, msg.displayText || msg.text, {
+    _mountHistoryMessageCard(msg, {insertIndex = undefined} = {}) {
+        return this.addMessage(msg.role, msg.displayText || msg.text, {
             rawPromptText: msg.text,
             animate: false,
             thinking: msg.thinking || '',
+            insertIndex,
             scrollOnAdd: false,
             trackInHistoryWindow: false,
             messageId: msg.id || '',
@@ -1632,7 +1833,34 @@ export class ChatPanelView {
             partial: Boolean(msg.partial),
             finishReason: msg.finishReason || '',
             errorMessage: msg.errorMessage || '',
-        }));
+        });
+    }
+
+    _cancelPrependScrollTimer() {
+        this._historyMountGen++;
+        if (this._prependScrollTimerId) {
+            this._clearTimer(this._prependScrollTimerId);
+            this._prependScrollTimerId = 0;
+        }
+    }
+
+    renderInitialHistory(allDetailed, onUserPromptSeen, {externalArchivedCount = 0} = {}) {
+        if (!this.messagesBox || !this.historyWindow) return;
+        this.clearMessages({buildEmpty: false});
+        const normalized = Array.isArray(allDetailed) ? allDetailed : [];
+        for (const msg of normalized) {
+            if (msg.role === 'user' && msg.text) {
+                onUserPromptSeen?.(msg.text);
+            }
+        }
+        const {initialSlice} = this.historyWindow.reset(normalized, {externalArchivedCount});
+        if (!initialSlice.length) {
+            this.buildEmptyState();
+            this.syncHistoryWindowButtons();
+            return;
+        }
+
+        const mounted = initialSlice.map(msg => this._mountHistoryMessageCard(msg));
         this.historyWindow.registerMountedInitialCards(mounted);
         this.syncHistoryWindowButtons();
     }
@@ -1693,6 +1921,9 @@ export class ChatPanelView {
     async prependOlderHistoryBatch() {
         if (!this.historyWindow?.hasOlder || !this.messagesBox || this._archivePageLoading) return;
 
+        this._cancelPrependScrollTimer();
+        const mountGen = this._historyMountGen;
+
         if (
             this.historyWindow.windowStart === 0 &&
             this.historyWindow.externalArchivedCount > 0 &&
@@ -1701,7 +1932,7 @@ export class ChatPanelView {
             this._archivePageLoading = true;
             try {
                 const archivePage = await this._onLoadOlderArchivePage(DEFAULT_HISTORY_PAGE_SIZE);
-                if (!this.historyWindow || !this.messagesBox) return;
+                if (mountGen !== this._historyMountGen || !this.historyWindow || !this.messagesBox) return;
                 if (archivePage && Array.isArray(archivePage.messages)) {
                     this.historyWindow.prependArchivedMessages(archivePage.messages, {
                         remainingExternalCount: Number(archivePage.olderRemainingCount ?? 0),
@@ -1714,6 +1945,7 @@ export class ChatPanelView {
             }
         }
 
+        if (mountGen !== this._historyMountGen) return;
         if (!this.historyWindow?.hasOlder || !this.messagesBox) {
             this.syncHistoryWindowButtons();
             return;
@@ -1736,30 +1968,8 @@ export class ChatPanelView {
         }
 
         const baseInsertIdx = this._loadMoreBtn ? 1 : 0;
-        const prependedCards = slice.map((msg, offset) => this.addMessage(msg.role, msg.displayText || msg.text, {
-            rawPromptText: msg.text,
-            animate: false,
-            thinking: msg.thinking || '',
+        const prependedCards = slice.map((msg, offset) => this._mountHistoryMessageCard(msg, {
             insertIndex: baseInsertIdx + offset,
-            scrollOnAdd: false,
-            trackInHistoryWindow: false,
-            messageId: msg.id || '',
-            turnId: msg.turnId || '',
-            replyTo: msg.replyTo || '',
-            createdAt: msg.createdAt || '',
-            ts: msg.ts || 0,
-            modelId: msg.modelId || '',
-            selectedModelId: msg.selectedModelId || '',
-            reportedModelId: msg.reportedModelId || '',
-            memoryReferences: msg.memoryReferences,
-            memoryReason: msg.memoryReason,
-            taskChoices: msg.taskChoices,
-            taskProgress: msg.taskProgress,
-            backend: msg.backend || '',
-            status: msg.status || 'completed',
-            partial: Boolean(msg.partial),
-            finishReason: msg.finishReason || '',
-            errorMessage: msg.errorMessage || '',
         }));
 
         const evictedBottom = this.historyWindow.commitPrependedBatch(
@@ -1773,7 +1983,9 @@ export class ChatPanelView {
         this.syncHistoryWindowButtons();
         this.updateJumpBottomVisibility();
 
-        this._scheduleTimeout(20, () => {
+        this._prependScrollTimerId = this._scheduleTimeout(20, () => {
+            if (mountGen !== this._historyMountGen) return;
+            this._prependScrollTimerId = 0;
             if (!adj || !this.messagesBox) return;
             let shiftPx = Math.max(0, adj.upper - prevUpper);
             try {
@@ -1791,6 +2003,7 @@ export class ChatPanelView {
     }
 
     restoreLatestHistoryWindow() {
+        this._cancelPrependScrollTimer();
         if (!this.messagesBox || !this.historyWindow) return;
         const all = [...this.historyWindow.allMessages];
         const prevArchivedCount = this.historyWindow.externalArchivedCount;
@@ -1806,6 +2019,7 @@ export class ChatPanelView {
                 this._cardFactory.destroyCardActor(c);
             }
         }
+        this.syncApprovalScrollVisibility();
         if (this._loadMoreBtn) {
             try { this._loadMoreBtn.destroy(); } catch (_) {}
             this._loadMoreBtn = null;
@@ -1817,30 +2031,7 @@ export class ChatPanelView {
 
         if (!liveCard) {
             const {initialSlice} = this.historyWindow.reset(all, {externalArchivedCount: prevArchivedCount});
-            const mounted = initialSlice.map(msg => this.addMessage(msg.role, msg.displayText || msg.text, {
-                rawPromptText: msg.text,
-                animate: false,
-                thinking: msg.thinking || '',
-                scrollOnAdd: false,
-                trackInHistoryWindow: false,
-                messageId: msg.id || '',
-                turnId: msg.turnId || '',
-                replyTo: msg.replyTo || '',
-                createdAt: msg.createdAt || '',
-                ts: msg.ts || 0,
-                modelId: msg.modelId || '',
-                selectedModelId: msg.selectedModelId || '',
-                reportedModelId: msg.reportedModelId || '',
-                memoryReferences: msg.memoryReferences,
-                memoryReason: msg.memoryReason,
-                taskChoices: msg.taskChoices,
-                taskProgress: msg.taskProgress,
-                backend: msg.backend || '',
-                status: msg.status || 'completed',
-                partial: Boolean(msg.partial),
-                finishReason: msg.finishReason || '',
-                errorMessage: msg.errorMessage || '',
-            }));
+            const mounted = initialSlice.map(msg => this._mountHistoryMessageCard(msg));
             this.historyWindow.registerMountedInitialCards(mounted);
         } else {
             const liveMsgIdx = liveCard.messageId
@@ -1848,30 +2039,7 @@ export class ChatPanelView {
                 : -1;
             const beforeLive = liveMsgIdx >= 0 ? all.slice(0, liveMsgIdx) : all;
             const startIdx = Math.max(0, beforeLive.length - (DEFAULT_INITIAL_HISTORY_COUNT - 1));
-            const mountedBefore = beforeLive.slice(startIdx).map(msg => this.addMessage(msg.role, msg.displayText || msg.text, {
-                rawPromptText: msg.text,
-                animate: false,
-                thinking: msg.thinking || '',
-                scrollOnAdd: false,
-                trackInHistoryWindow: false,
-                messageId: msg.id || '',
-                turnId: msg.turnId || '',
-                replyTo: msg.replyTo || '',
-                createdAt: msg.createdAt || '',
-                ts: msg.ts || 0,
-                modelId: msg.modelId || '',
-                selectedModelId: msg.selectedModelId || '',
-                reportedModelId: msg.reportedModelId || '',
-                memoryReferences: msg.memoryReferences,
-                memoryReason: msg.memoryReason,
-                taskChoices: msg.taskChoices,
-                taskProgress: msg.taskProgress,
-                backend: msg.backend || '',
-                status: msg.status || 'completed',
-                partial: Boolean(msg.partial),
-                finishReason: msg.finishReason || '',
-                errorMessage: msg.errorMessage || '',
-            }));
+            const mountedBefore = beforeLive.slice(startIdx).map(msg => this._mountHistoryMessageCard(msg));
             if (liveBox) this.messagesBox.add_child(liveBox);
             this.historyWindow.allMessages = all;
             this.historyWindow.windowStart = startIdx;
@@ -1886,6 +2054,7 @@ export class ChatPanelView {
     }
 
     clearMessages({buildEmpty = true} = {}) {
+        this._cancelPrependScrollTimer();
         this.setMemoryReceipt();
         for (const c of this.mountedCards) {
             this._cardFactory.destroyCardActor(c);
@@ -1895,6 +2064,7 @@ export class ChatPanelView {
         this._loadNewerBtn = null;
         this._empty = null;
         this.messagesBox?.destroy_all_children();
+        this.syncApprovalScrollVisibility();
         this.userScrolledUp = false;
         this.updateJumpBottomVisibility();
         if (buildEmpty) this.buildEmptyState();
@@ -1907,11 +2077,37 @@ export class ChatPanelView {
         }
     }
 
-    dispose() {
-        if (this._scrollIdleId) {
-            this._clearTimer(this._scrollIdleId);
-            this._scrollIdleId = 0;
+    releaseNonActorState({disposeCards = false} = {}) {
+        if (this._releasedNonActorState) return;
+        this._releasedNonActorState = true;
+        this._cancelPrependScrollTimer();
+        this.cancelPendingWidthUpdates();
+        if (this._scrollIdleId) this._clearTimer(this._scrollIdleId);
+        this._scrollIdleId = 0;
+        this._scrollAnimation = null;
+        this._archivePageLoading = false;
+        const adjustment = this._scrollAdjustment;
+        for (const id of [this._vadjValueSig, this._vadjUpperSig]) {
+            if (id) {
+                try { adjustment?.disconnect(id); } catch (_) {}
+            }
         }
+        this._vadjValueSig = this._vadjUpperSig = 0;
+        this._scrollAdjustment = null;
+
+        for (const card of this.mountedCards) {
+            if (disposeCards) this._cardFactory.destroyCardActor(card);
+            else if (card.renderTimer) {
+                this._clearTimer(card.renderTimer);
+                card.renderTimer = 0;
+            }
+        }
+        this.historyWindow?.clear();
+        this.historyWindow = null;
+    }
+
+    dispose() {
+        this.hideChatWork();
         if (this._entryTextChangedSig && this.entry?.clutter_text) {
             try { this.entry.clutter_text.disconnect(this._entryTextChangedSig); } catch (_) {}
             this._entryTextChangedSig = 0;
@@ -1924,24 +2120,9 @@ export class ChatPanelView {
             try { this._approvalScroll.disconnect(this._approvalAllocSig); } catch (_) {}
             this._approvalAllocSig = 0;
         }
-        const vadj = this.scroll?.vadjustment;
-        if (vadj) {
-            if (this._vadjValueSig) {
-                try { vadj.disconnect(this._vadjValueSig); } catch (_) {}
-            }
-            if (this._vadjUpperSig) {
-                try { vadj.disconnect(this._vadjUpperSig); } catch (_) {}
-            }
-            this._vadjValueSig = this._vadjUpperSig = 0;
-        }
+        this.releaseNonActorState({disposeCards: true});
 
-        for (const c of this.mountedCards) {
-            this._cardFactory.destroyCardActor(c);
-        }
-        this.historyWindow?.clear();
-        this.historyWindow = null;
-
-        for (const actor of [this._statusDot, this._jumpBottomBtn, this.chatBox, this.wrapper]) {
+        for (const actor of [this._jumpBottomBtn, this.chatBox, this.wrapper]) {
             try { actor?.remove_all_transitions?.(); } catch (_) {}
         }
 
@@ -1952,6 +2133,7 @@ export class ChatPanelView {
         this._sendButton = this._stopButton = this._newButton = this._sessionMenuBtn = null;
         this._sessionMenuBox = this._editBanner = this._editBannerLabel = null;
         this._routeBanner = this._routeBannerLabel = this._currentRouteSuggestion = null;
+        this._slashItemButtons = [];
         this._fileAttachBar = this._filePathEntry = this._attachmentBar = this._slashMenuBox = null;
         this._jumpBottomBtn = this._loadMoreBtn = this._loadNewerBtn = this._empty = null;
     }

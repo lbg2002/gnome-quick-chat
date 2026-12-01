@@ -87,7 +87,10 @@ export class DshSdkTurn {
 
     async respond({requestId, decision, questionDrafts, alwaysAllow}) {
         const pending = this.pending.get(requestId);
-        if (!pending || pending.sending || alwaysAllow) return {sent: false};
+        if (!pending || alwaysAllow) return {sent: false};
+        if (pending.sending) {
+            return {sent: false, alreadyDelivered: true, rejected: 'already_sent_awaiting_backend'};
+        }
         let result;
         if (pending.questions) {
             if (!['modify', 'allow', 'deny'].includes(decision)) return {sent: false};

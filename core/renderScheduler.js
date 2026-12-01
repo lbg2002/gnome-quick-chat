@@ -2,7 +2,7 @@
  * Pure-JS Unified Render Scheduler, Tool Dot Differ/Folder, UI Buffer Capper,
  * and Windowed History Actor Controller (Stage D2 & D3, zero GJS dependencies).
  */
-import {formatAskUserAnswerSummary, getToolBatchStatus, getToolEndStatus, isSideEffectingToolExecution} from '../protocol.js';
+import {computePermissionScope, formatAskUserAnswerSummary, getToolBatchStatus, getToolEndStatus, isSideEffectingToolExecution} from '../protocol.js';
 import {extractUserQuestionAndAttachmentsFromPrompt} from './attachmentManager.js';
 
 const UTF8_ENCODER = new TextEncoder();
@@ -113,7 +113,8 @@ export function formatMemoryReceipt({message, memoryTurnId, memoryPrompt} = {}) 
  * Releases all Actor, trace node, renderState, closure, and timer references on an evicted or destroyed card (Stage R8).
  */
 export function releaseCardRuntimeReferences(card, {clearTimer = null} = {}) {
-    if (!card || typeof card !== 'object') return;
+    if (!card || typeof card !== 'object' || card.released) return;
+    card.released = true;
     if (card.renderTimer) {
         if (typeof clearTimer === 'function') {
             try { clearTimer(card.renderTimer); } catch (_) {}
@@ -136,15 +137,25 @@ export function releaseCardRuntimeReferences(card, {clearTimer = null} = {}) {
         for (const node of card.toolNodes) {
             if (!node || typeof node !== 'object') continue;
             node.dot = null;
+            node.dotBtn = null;
+            node.rawInput = null;
+            node.questionDrafts = null;
+            node.earlyExecutionEnd = null;
             node.questionOptionButtons = null;
             node.customAnswerEntry = null;
             node.input = null;
         }
         card.toolNodes = [];
     }
+    card.toolTraceIndex = null;
+    card.mountedToolDots?.clear();
     try { card.dirtyToolNodeIds?.clear?.(); } catch (_) {}
-    if (card.detailDrawer && card.detailDrawer.get_parent?.() !== card.traceBox) {
-        try { card.detailDrawer.destroy?.(); } catch (_) {}
+    if (card.detailDrawer) {
+        try {
+            if (!card.traceBox || card.detailDrawer.get_parent?.() !== card.traceBox) {
+                card.detailDrawer.destroy?.();
+            }
+        } catch (_) {}
     }
     if (card.box) {
         try { card.box.remove_all_transitions?.(); } catch (_) {}
@@ -163,7 +174,28 @@ export function releaseCardRuntimeReferences(card, {clearTimer = null} = {}) {
     card.flushRender = null;
     card.scheduleRender = null;
     card.syncContinueVisibility = null;
-    card.released = true;
+    card.dotsRow = null;
+    card.thinkingDot = null;
+    card.toolDotsBox = null;
+    card.foldedDotsBtn = null;
+    card.traceHintLabel = null;
+    card.drawerTitle = null;
+    card.drawerCloseBtn = null;
+    card.drawerSummary = null;
+    card.drawerExpandBtn = null;
+    card.questionFormBox = null;
+    card.renderedQuestionWidgets = null;
+    card.renderedQuestionNodeId = null;
+    card.drawerBody = null;
+    card.drawerActions = null;
+    card.allowBtn = null;
+    card.alwaysBtn = null;
+    card.denyBtn = null;
+    card.questionActions = null;
+    card.submitAnswerBtn = null;
+    card.skipAnswerBtn = null;
+    card.cancelQuestionBtn = null;
+    card.replyDetails = null;
 }
 
 const BACKEND_FALLBACK_LABELS = Object.freeze({
@@ -237,110 +269,210 @@ export function computeToolDotVisualState(node, selectedNodeId = null) {
  *    unconfirmed batch endings mark still-running tools in that batch as `'unknown'`)
  *  - Turn cancellation / settlement in intermediate states (`'interrupted'` / `'unknown'` / `'denied'`)
  */
-export function applyToolTraceEventToCard(card, event, {
-    findOrCreateNode = null,
-    activeTurn = null,
-} = {}) {
-    if (!card || !Array.isArray(card.toolNodes) || !event || typeof event !== 'object') {
-        return {node: null, nextPending: null, stillWaiting: false};
+function updatePreferredTraceSlot(trace, node, preferred) {
+    if (trace.preferredIds.has(node.id) === preferred) return;
+    let first = 0;
+    let last = trace.preferred.length;
+    const index = trace.order.get(node.id);
+    while (first < last) {
+        const middle = (first + last) >>> 1;
+        if (trace.preferred[middle].index < index) first = middle + 1;
+        else last = middle;
     }
+    if (preferred) {
+        trace.preferred.splice(first, 0, {index, id: node.id});
+        trace.preferredIds.add(node.id);
+    } else {
+        trace.preferred.splice(first, 1);
+        trace.preferredIds.delete(node.id);
+    }
+}
 
-    const markDirty = node => {
-        if (node?.id) {
-            card.dirtyToolNodeIds?.add(node.id);
+function indexTraceNode(trace, node) {
+    if (!trace.byId.has(node.id)) trace.order.set(node.id, trace.byId.size);
+    trace.byId.set(node.id, node);
+    if (node.requestId) trace.byRequestId.set(node.requestId, node);
+    if (node.toolCallId) trace.byToolCallId.set(node.toolCallId, node);
+    if (node.status === 'running') {
+        trace.running.add(node);
+        if (!trace.lastRunning || (node.index ?? 0) >= (trace.lastRunning.index ?? 0)) trace.lastRunning = node;
+    }
+    updatePreferredTraceSlot(trace, node, node.status === 'running' || node.status === 'error');
+    const pending = node.status === 'pending_approval' || node.status === 'sending_approval' ||
+        node.approvalPhase === 'awaiting_ack' ||
+        (node.earlyExecutionEnd?.awaitingApproval &&
+            node.approvalPhase !== 'resolved' && node.approvalPhase !== 'expired');
+    const unboundName = pending && !node.toolCallId ? node.toolName : '';
+    const previousName = trace.unboundNames.get(node);
+    if (previousName !== unboundName) {
+        if (previousName) {
+            const previous = trace.unboundPending.get(previousName);
+            previous.delete(node);
+            if (!previous.size) trace.unboundPending.delete(previousName);
+            trace.unboundNames.delete(node);
         }
-    };
-    const syncCardActiveTool = () => {
-        card.activeTool = card.toolNodes.some(
-            n => n.status === 'running' || n.status === 'pending_approval' || n.status === 'sending_approval'
-        );
-        if (card.dirty && typeof card.dirty === 'object') {
-            card.dirty.tools = true;
+        if (unboundName) {
+            if (!trace.unboundPending.has(unboundName)) trace.unboundPending.set(unboundName, new Set());
+            trace.unboundPending.get(unboundName).add(node);
+            trace.unboundNames.set(node, unboundName);
         }
-    };
-    const findNextPending = () => card.toolNodes.find(
-        n => n.status === 'pending_approval' || n.status === 'sending_approval'
-    ) || null;
+    }
+    if (pending) {
+        trace.pending.add(node);
+    } else {
+        trace.pending.delete(node);
+    }
+}
 
-    const defaultCreateNode = (targetCard, info = {}) => {
-        const index = targetCard.toolNodes.length + 1;
-        const node = {
-            id: `tool_${index}_${Date.now()}`,
+export function getToolTraceIndex(card) {
+    const nodes = card?.toolNodes;
+    if (!Array.isArray(nodes)) return null;
+    if (card.toolTraceIndex?.nodes !== nodes || card.toolTraceIndex.byId.size !== nodes.length) {
+        const trace = {nodes, byId: new Map(), byRequestId: new Map(), byToolCallId: new Map(),
+            pending: new Set(), running: new Set(), order: new Map(), preferred: [], preferredIds: new Set(),
+            unboundPending: new Map(), unboundNames: new Map()};
+        for (const node of nodes) indexTraceNode(trace, node);
+        card.toolTraceIndex = trace;
+    }
+    return card.toolTraceIndex;
+}
+
+export function setToolTraceStatus(card, node, status) {
+    const trace = getToolTraceIndex(card);
+
+    if (status !== 'running' && trace.running.delete(node) && trace.lastRunning === node) {
+        trace.lastRunning = null;
+        for (const running of trace.running) {
+            if (!trace.lastRunning || (running.index ?? 0) >= (trace.lastRunning.index ?? 0)) trace.lastRunning = running;
+        }
+    }
+    node.status = status;
+    indexTraceNode(trace, node);
+    card.activeTool = Boolean(trace.running.size || trace.pending.size);
+}
+
+export function findOrCreateToolTraceNode(card, info = {}) {
+    const trace = getToolTraceIndex(card);
+    if (!trace) return null;
+    const requestId = String(info.requestId || '').trim();
+    const toolCallId = String(info.toolCallId || '').trim();
+    const toolName = String(info.toolName || '');
+    const byRequest = requestId ? trace.byRequestId.get(requestId) : null;
+    const byTool = toolCallId ? trace.byToolCallId.get(toolCallId) : null;
+    const reqMatchesTool = !toolCallId || !byRequest?.toolCallId || byRequest.toolCallId === toolCallId;
+    const toolMatchesReq = !requestId || !byTool?.requestId || byTool.requestId === requestId;
+    let node = (byRequest && reqMatchesTool ? byRequest : null) || (byTool && toolMatchesReq ? byTool : null);
+    if (!node && !requestId && info.matchPendingWithoutToolCallId && toolName !== '工具') {
+        const candidates = trace.unboundPending.get(toolName);
+        if (candidates?.size === 1) node = candidates.values().next().value;
+    }
+    if (!node) {
+        const index = card.toolNodes.length + 1;
+        const id = `tool_${index}_${Date.now()}`;
+        const defaultScope = computePermissionScope(toolName || '工具', info.summary || '');
+        node = {
+            id,
             index,
-            requestId: String(info.requestId || ''),
-            toolCallId: String(info.toolCallId || ''),
-            toolName: String(info.toolName || '工具'),
-            operationLabel: String(info.operationLabel || ''),
-            riskLevel: String(info.riskLevel || 'medium'),
-            riskLabel: String(info.riskLabel || ''),
-            riskWarnings: Array.isArray(info.riskWarnings) ? [...info.riskWarnings] : [],
-            fullCommand: String(info.fullCommand || ''),
-            cwd: String(info.cwd || ''),
-            realCwd: String(info.realCwd || ''),
-            displayPath: String(info.displayPath || ''),
-            realPath: String(info.realPath || ''),
-            networkOrigin: String(info.networkOrigin || ''),
-            targetMismatch: Boolean(info.targetMismatch),
-            symlinkEscape: Boolean(info.symlinkEscape),
-            summary: String(info.summary || ''),
-            reason: String(info.reason || ''),
-            detail: String(info.detail || ''),
-            duration: typeof info.duration === 'number' && info.duration > 0 ? info.duration : 0,
+            requestId: requestId || '',
+            toolCallId: toolCallId || '',
+            toolName: toolName || '工具',
+            operationLabel: String(info.operationLabel || defaultScope.operationLabel || ''),
+            riskLevel: String(info.riskLevel || defaultScope.riskLevel || 'medium'),
+            riskLabel: String(info.riskLabel || defaultScope.riskLabel || ''),
+            riskWarnings: Array.isArray(info.riskWarnings)
+                ? [...info.riskWarnings]
+                : [...(defaultScope.riskWarnings || [])],
+            fullCommand: String(info.fullCommand || defaultScope.fullCommand || ''),
+            cwd: String(info.cwd || defaultScope.cwd || ''),
+            realCwd: String(info.realCwd || defaultScope.realCwd || ''),
+            displayPath: String(info.displayPath || defaultScope.displayPath || ''),
+            realPath: String(info.realPath || defaultScope.realPath || ''),
+            networkOrigin: String(info.networkOrigin || defaultScope.networkOrigin || ''),
+            targetMismatch: Boolean(info.targetMismatch || defaultScope.targetMismatch),
+            symlinkEscape: Boolean(info.symlinkEscape || defaultScope.symlinkEscape),
+            detailsExpanded: false,
+            summary: '',
+            reason: '',
+            detail: '',
+            duration: 0,
             status: 'running',
             approvalState: '',
-            approvalPhase: '',
-            scopeKey: String(info.scopeKey || ''),
-            allowSessionRule: Boolean(info.allowSessionRule),
-            sessionRuleLabel: String(info.sessionRuleLabel || ''),
+            scopeKey: info.scopeKey ?? defaultScope.scopeKey,
+            allowSessionRule: typeof info.allowSessionRule === 'boolean'
+                ? info.allowSessionRule
+                : defaultScope.allowSessionRule,
+            sessionRuleLabel: info.sessionRuleLabel || defaultScope.sessionRuleLabel,
             isQuestion: Boolean(info.isQuestion),
             questions: Array.isArray(info.questions) ? info.questions : [],
             rawInput: info.rawInput && typeof info.rawInput === 'object' ? info.rawInput : null,
+            questionDrafts: null,
+            validationHint: '',
+            userAnswerSummary: '',
             deliveryError: '',
+            _lastStyleKey: '',
         };
-        targetCard.toolNodes.push(node);
-        markDirty(node);
-        return node;
-    };
 
-    const resolveOrCreate = info => {
-        if (typeof findOrCreateNode === 'function') {
-            return findOrCreateNode(card, info);
-        }
-        const reqId = String(info.requestId || '').trim();
-        const tcId = String(info.toolCallId || '').trim();
-        let existing = null;
-        if (reqId) {
-            existing = card.toolNodes.find(n => n.requestId && n.requestId === reqId) || null;
-        }
-        if (!existing && tcId) {
-            existing = card.toolNodes.find(n => n.toolCallId && n.toolCallId === tcId) || null;
-        }
-        if (!existing && info.matchPendingWithoutToolCallId && info.toolName && info.toolName !== '工具') {
-            for (let i = card.toolNodes.length - 1; i >= 0; i--) {
-                const cand = card.toolNodes[i];
-                if (
-                    cand.toolName === info.toolName &&
-                    (cand.status === 'pending_approval' || cand.status === 'sending_approval') &&
-                    !cand.toolCallId
-                ) {
-                    existing = cand;
-                    break;
-                }
-            }
-        }
-        if (existing) {
-            if (reqId && !existing.requestId) existing.requestId = reqId;
-            if (tcId && !existing.toolCallId) existing.toolCallId = tcId;
-            if (info.toolName && info.toolName !== '工具' && (!existing.toolName || existing.toolName === '工具')) {
-                existing.toolName = String(info.toolName);
-            }
-            if (info.summary && !existing.summary) existing.summary = String(info.summary);
-            if (info.detail) existing.detail = String(info.detail);
-            markDirty(existing);
-            return existing;
-        }
-        return defaultCreateNode(card, info);
+        if (byRequest) node.requestId = '';
+        if (byTool) node.toolCallId = '';
+        card.toolNodes.push(node);
+    } else {
+        if (requestId && !byRequest && !node.requestId) node.requestId = requestId;
+        if (toolCallId && !byTool && !node.toolCallId) node.toolCallId = toolCallId;
+        if (toolName && toolName !== '工具' && node.toolName === '工具') node.toolName = toolName;
+    }
+    if (info.operationLabel) node.operationLabel = String(info.operationLabel);
+    if (info.riskLevel) node.riskLevel = String(info.riskLevel);
+    if (info.riskLabel) node.riskLabel = String(info.riskLabel);
+    if (Array.isArray(info.riskWarnings) && info.riskWarnings.length > 0) {
+        node.riskWarnings = [...info.riskWarnings];
+    }
+    if (info.fullCommand) node.fullCommand = String(info.fullCommand);
+    if (info.cwd) node.cwd = String(info.cwd);
+    if (info.realCwd) node.realCwd = String(info.realCwd);
+    if (info.displayPath) node.displayPath = String(info.displayPath);
+    if (info.realPath) node.realPath = String(info.realPath);
+    if (info.networkOrigin) node.networkOrigin = String(info.networkOrigin);
+    if (info.targetMismatch) node.targetMismatch = true;
+    if (info.symlinkEscape) node.symlinkEscape = true;
+
+    if (info.isQuestion) {
+        node.isQuestion = true;
+        node.allowSessionRule = false;
+        node.scopeKey = '';
+        node.sessionRuleLabel = '';
+        if (Array.isArray(info.questions) && info.questions.length > 0) node.questions = info.questions;
+        if (info.rawInput && typeof info.rawInput === 'object') node.rawInput = info.rawInput;
+        if (info.summary) node.summary = info.summary;
+    } else if (info.summary && !node.summary) {
+        node.summary = info.summary;
+    }
+    if (info.reason && !node.reason) node.reason = info.reason;
+    if (info.detail) node.detail = info.detail;
+    if (!node.isQuestion && typeof info.scopeKey === 'string') node.scopeKey = info.scopeKey;
+    if (!node.isQuestion && typeof info.allowSessionRule === 'boolean') node.allowSessionRule = info.allowSessionRule;
+    if (!node.isQuestion && typeof info.sessionRuleLabel === 'string') node.sessionRuleLabel = info.sessionRuleLabel;
+    if (typeof info.duration === 'number' && info.duration > 0) node.duration = info.duration;
+
+    indexTraceNode(trace, node);
+    card.dirtyToolNodeIds?.add(node.id);
+    return node;
+}
+
+export function applyToolTraceEventToCard(card, event, {
+    findOrCreateNode = findOrCreateToolTraceNode,
+    activeTurn = null,
+} = {}) {
+    const trace = getToolTraceIndex(card);
+    if (!trace || !event || typeof event !== 'object') {
+        return {node: null, nextPending: null, stillWaiting: false};
+    }
+    const markDirty = node => card.dirtyToolNodeIds?.add(node.id);
+    const syncCardActiveTool = () => {
+        card.activeTool = Boolean(trace.running.size || trace.pending.size);
+        if (card.dirty) card.dirty.tools = true;
     };
+    const findNextPending = () => trace.pending.values().next().value || null;
+    const resolveOrCreate = info => (findOrCreateNode || findOrCreateToolTraceNode)(card, info);
 
     const type = String(event.type || '');
 
@@ -372,7 +504,7 @@ export function applyToolTraceEventToCard(card, event, {
                 node.status !== 'pending_approval' &&
                 node.status !== 'sending_approval'
             ) {
-                node.status = 'running';
+                setToolTraceStatus(card, node, 'running');
             }
             markDirty(node);
         }
@@ -410,7 +542,7 @@ export function applyToolTraceEventToCard(card, event, {
         });
         if (node) {
             if (node.status !== 'done' && node.status !== 'error' && node.status !== 'denied') {
-                node.status = 'pending_approval';
+                setToolTraceStatus(card, node, 'pending_approval');
             }
             node.allowSkip = event.allowSkip !== false;
             node.approvalState = 'pending';
@@ -418,7 +550,7 @@ export function applyToolTraceEventToCard(card, event, {
             if (!hadPendingBefore || !card.selectedNodeId) {
                 card.selectedNodeId = node.id;
             } else {
-                const selNode = card.toolNodes.find(n => n.id === card.selectedNodeId);
+                const selNode = trace.byId.get(card.selectedNodeId);
                 if (!selNode || selNode.status !== 'pending_approval') {
                     card.selectedNodeId = node.id;
                 }
@@ -436,11 +568,12 @@ export function applyToolTraceEventToCard(card, event, {
     }
 
     if (type === 'permission_resolved') {
-        let node = card.toolNodes.find(
-            n => (event.requestId && n.requestId === event.requestId) ||
-                 (event.toolCallId && n.toolCallId === event.toolCallId)
-        ) || null;
-        if (!node && event.autoApproved && event.requestId) {
+        let node = (event.requestId ? trace.byRequestId.get(event.requestId)
+            : trace.byToolCallId.get(event.toolCallId)) || null;
+        if (node?.toolCallId && event.toolCallId && node.toolCallId !== event.toolCallId) node = null;
+        const byTool = trace.byToolCallId.get(event.toolCallId);
+        if (!node && event.autoApproved && event.requestId &&
+            !trace.byRequestId.has(event.requestId) && !byTool?.requestId) {
             node = resolveOrCreate({
                 requestId: event.requestId,
                 toolCallId: event.toolCallId || '',
@@ -450,17 +583,20 @@ export function applyToolTraceEventToCard(card, event, {
         }
         const allow = (event.decision === 'allow' || event.decision === 'modify') && !event.timedOut;
         if (node) {
+            if (node.approvalPhase === 'expired') {
+                return {node, nextPending: findNextPending(), stillWaiting: Boolean(findNextPending()), allow};
+            }
             node.deliveryError = '';
             node.approvalPhase = 'resolved';
             if (!allow) {
-                node.status = 'denied';
+                setToolTraceStatus(card, node, 'denied');
                 node.approvalState = event.timedOut ? 'timed_out' : 'denied';
             } else {
                 if (node.status !== 'done' && node.status !== 'error') {
                     if (node.earlyExecutionEnd) {
-                        node.status = node.earlyExecutionEnd.status;
+                        setToolTraceStatus(card, node, node.earlyExecutionEnd.status);
                     } else {
-                        node.status = 'running';
+                        setToolTraceStatus(card, node, 'running');
                     }
                 }
                 if (event.autoApproved) {
@@ -491,6 +627,7 @@ export function applyToolTraceEventToCard(card, event, {
                         : 'allowed';
                 }
             }
+            indexTraceNode(trace, node);
             markDirty(node);
             if (card.selectedNodeId === node.id) {
                 const nextPendingSel = findNextPending();
@@ -514,10 +651,16 @@ export function applyToolTraceEventToCard(card, event, {
         const reqId = String(event.requestId || '').trim();
         let node = null;
         if (tcId) {
-            node = card.toolNodes.find(n => n.toolCallId && n.toolCallId === tcId) || null;
+            const byTool = trace.byToolCallId.get(tcId) || null;
+            if (byTool && (!reqId || !byTool.requestId || byTool.requestId === reqId)) {
+                node = byTool;
+            }
         }
-        if (!node && reqId) {
-            node = card.toolNodes.find(n => n.requestId && n.requestId === reqId) || null;
+        if (!node && !tcId && reqId) {
+            const byReq = trace.byRequestId.get(reqId) || null;
+            if (byReq && !byReq.toolCallId) {
+                node = byReq;
+            }
         }
         if (!node) {
             node = resolveOrCreate({
@@ -538,6 +681,11 @@ export function applyToolTraceEventToCard(card, event, {
                 node.status === 'done' ||
                 node.status === 'error' ||
                 node.status === 'denied';
+            const isAwaitingAck =
+                trace.pending.has(node) ||
+                node.status === 'pending_approval' ||
+                node.status === 'sending_approval' ||
+                node.approvalPhase === 'awaiting_ack';
             if (event.detail && (!isAlreadyFinal || !node.detail)) {
                 node.detail = String(event.detail);
             }
@@ -545,12 +693,14 @@ export function applyToolTraceEventToCard(card, event, {
                 node.duration = event.duration;
             }
             if (!isAlreadyFinal) {
-                node.status = getToolEndStatus(event);
+                const status = getToolEndStatus(event);
                 node.earlyExecutionEnd = {
-                    status: node.status,
+                    status,
                     detail: node.detail || '',
                     duration: node.duration || 0,
+                    awaitingApproval: isAwaitingAck,
                 };
+                setToolTraceStatus(card, node, status);
             }
             markDirty(node);
         }
@@ -564,10 +714,10 @@ export function applyToolTraceEventToCard(card, event, {
             ? event.toolCallIds.map(id => String(id || '').trim()).filter(Boolean)
             : [];
         if (ids.length > 0) {
-            const confirmedIds = new Set(ids);
-            for (const node of card.toolNodes) {
-                if (node.status === 'running' && node.toolCallId && confirmedIds.has(node.toolCallId)) {
-                    node.status = getToolBatchStatus(event, node.toolCallId);
+            for (const id of new Set(ids)) {
+                const node = trace.byToolCallId.get(id);
+                if (node?.status === 'running') {
+                    setToolTraceStatus(card, node, getToolBatchStatus(event, node.toolCallId));
                     markDirty(node);
                 }
             }
@@ -581,9 +731,10 @@ export function applyToolTraceEventToCard(card, event, {
         const terminalStatus = event.status || (event.aborted ? 'cancelled' : 'completed');
         const isAbnormalExit = terminalStatus !== 'completed';
         const isCancelledOrInterrupted = terminalStatus === 'cancelled' || terminalStatus === 'interrupted';
-        for (const node of card.toolNodes) {
-            if (node.status === 'pending_approval' || node.status === 'sending_approval') {
-                node.status = isCancelledOrInterrupted ? 'interrupted' : 'denied';
+        for (const node of new Set([...trace.pending, ...trace.running])) {
+            if (trace.pending.has(node)) {
+                node.approvalPhase = 'resolved';
+                setToolTraceStatus(card, node, isCancelledOrInterrupted ? 'interrupted' : 'denied');
                 node.approvalState = terminalStatus === 'timed_out'
                     ? 'timed_out'
                     : (isCancelledOrInterrupted ? 'cancelled' : 'denied');
@@ -592,7 +743,7 @@ export function applyToolTraceEventToCard(card, event, {
                     card.selectedNodeId = null;
                 }
             } else if (node.status === 'running') {
-                node.status = isAbnormalExit ? 'interrupted' : 'unknown';
+                setToolTraceStatus(card, node, isAbnormalExit ? 'interrupted' : 'unknown');
                 markDirty(node);
             }
         }
@@ -618,6 +769,7 @@ export function partitionToolDotsForLayout(toolNodes, {
     expanded = false,
     dotsExpanded = undefined,
     selectedNodeId = null,
+    trace = null,
 } = {}) {
     const list = Array.isArray(toolNodes) ? toolNodes : [];
     const effectiveMaxVisible = Math.max(4, Number(maxVisible ?? maxVisibleDots) || DEFAULT_MAX_VISIBLE_TOOL_DOTS);
@@ -632,45 +784,96 @@ export function partitionToolDotsForLayout(toolNodes, {
         };
     }
 
-    const pinnedIds = new Set();
-    for (const n of list) {
-        if (
-            n.id === selectedNodeId ||
-            n.status === 'pending_approval' ||
-            n.status === 'sending_approval' ||
-            n.status === 'running' ||
-            n.status === 'error' ||
-            n.status === 'denied' ||
-            n.status === 'interrupted' ||
-            n.status === 'unknown'
-        ) {
-            pinnedIds.add(n.id);
+    const budget = Math.max(4, effectiveMaxVisible - 1);
+    const visibleIds = new Set();
+    const selectedNode = trace ? trace.byId.get(selectedNodeId) : list.find(n => n.id === selectedNodeId);
+    if (selectedNode && visibleIds.size < effectiveMaxVisible) visibleIds.add(selectedNode.id);
+    if (trace) {
+        for (const node of trace.pending) {
+            if (visibleIds.size >= effectiveMaxVisible) break;
+            visibleIds.add(node.id);
+        }
+        // Pick the latest running/error slots without scanning completed nodes.
+        for (let i = trace.preferred.length - 1; i >= 0 && visibleIds.size < budget; i--) {
+            visibleIds.add(trace.preferred[i].id);
+        }
+    } else {
+        for (const node of list) {
+            if (visibleIds.size >= effectiveMaxVisible) break;
+            if (node.status === 'pending_approval' || node.status === 'sending_approval') {
+                visibleIds.add(node.id);
+            }
+        }
+        for (let i = list.length - 1; i >= 0 && visibleIds.size < budget; i--) {
+            const node = list[i];
+            if (node.status === 'running' || node.status === 'error') visibleIds.add(node.id);
         }
     }
-
-    const budget = Math.max(4, effectiveMaxVisible - 1);
-    const visibleIds = new Set(pinnedIds);
     for (let i = list.length - 1; i >= 0 && visibleIds.size < budget; i--) {
         visibleIds.add(list[i].id);
     }
 
     const foldedCount = Math.max(0, list.length - visibleIds.size);
-    if (foldedCount <= 1) {
-        const allIds = new Set(list.map(n => n.id));
-        return {
-            isFolded: false,
-            foldedCount: 0,
-            visibleIds: allIds,
-            visibleNodes: list,
-        };
+    if (foldedCount === 0) {
+        return {isFolded: false, foldedCount, visibleIds, visibleNodes: list};
     }
 
     return {
         isFolded: true,
         foldedCount,
         visibleIds,
-        visibleNodes: list.filter(n => visibleIds.has(n.id)),
+        visibleNodes: trace
+            ? [...visibleIds].map(id => trace.byId.get(id)).sort((a, b) => trace.order.get(a.id) - trace.order.get(b.id))
+            : list.filter(n => visibleIds.has(n.id)),
     };
+}
+
+// Retain a UTF-16 offset for the longest prefix that fits the UTF-8 budget.
+function trackPreviewBytes(state, text, maxBytes, knownAppend = false) {
+    let offset = state.text?.length ?? 0;
+    const rebuild = state.maxBytes !== maxBytes ||
+        (!knownAppend && state.text !== text && !text.startsWith(state.text ?? ''));
+    if (rebuild) {
+        Object.assign(state, {maxBytes, bytes: 0, prefixEnd: 0, prefixBytes: 0, saturated: false, cappedSource: undefined});
+        offset = 0;
+    } else if (text.length > offset && state.trailingHighSurrogate) {
+        // The previous update counted an unmatched high surrogate as U+FFFD.
+        offset--;
+        state.bytes -= 3;
+    }
+    if (rebuild || state.text !== text) {
+        for (let i = offset; i < text.length;) {
+            const unit = text.charCodeAt(i++);
+            const high = unit >= 0xd800 && unit <= 0xdbff;
+            const next = text.charCodeAt(i);
+            const paired = high && next >= 0xdc00 && next <= 0xdfff;
+            if (paired) i++;
+            const width = paired ? 4 : unit < 0x80 ? 1 : unit < 0x800 ? 2 : 3;
+            state.bytes += width;
+            if (state.saturated || (high && i === text.length && !paired)) continue;
+            if (state.prefixBytes + width > maxBytes) {
+                state.saturated = true;
+                state.cappedSource = text.slice(0, state.prefixEnd);
+            } else {
+                state.prefixBytes += width;
+                state.prefixEnd = i;
+            }
+        }
+        const last = text.charCodeAt(text.length - 1);
+        state.trailingHighSurrogate = last >= 0xd800 && last <= 0xdbff;
+        state.text = text;
+    }
+}
+
+export function updateDisplayPreview(state, text, maxBytes, expanded = false) {
+    trackPreviewBytes(state, text, maxBytes);
+    const fullByteLength = state.bytes;
+    if (expanded || fullByteLength <= maxBytes) {
+        return {sourcePreview: text, fullByteLength, isTruncatedForUi: false};
+    }
+    const sourcePreview = state.cappedSource ?? text.slice(0, state.prefixEnd);
+    const notice = `… [内容较长共 ${Math.ceil(fullByteLength / 1024)} KB，UI 仅展示摘要；可展开或点击复制获取完整原文]`;
+    return {sourcePreview, notice, fullByteLength, isTruncatedForUi: true};
 }
 
 /**
@@ -704,9 +907,17 @@ export function formatDisplayBufferWithCap(rawText, {
         };
     }
 
-    const head = str.slice(0, sliceChars);
+    let head = str.slice(0, sliceChars);
+    // Avoid snapping mid-line (e.g. leaving trailing "```" on a prose line without its closing rest)
+    const lastNl = head.lastIndexOf('\n');
+    if (lastNl >= Math.floor(head.length / 2)) {
+        head = head.slice(0, lastNl + 1);
+    }
+    const notice = `… [内容较长共 ${kbTotal} KB，UI 仅展示摘要；可展开或点击复制获取完整原文]`;
     return {
-        displayText: `${head}\n\n… [内容较长共 ${kbTotal} KB，UI 仅展示摘要；可展开或点击复制获取完整原文]`,
+        displayText: `${head}\n\n${notice}`,
+        sourcePreview: head,
+        notice,
         isTruncatedForUi: true,
         fullByteLength: encoded.byteLength,
     };
@@ -716,6 +927,17 @@ export function appendBoundedInMemoryText(existingText, deltaText, maxChars = UI
     const next = String(existingText || '') + String(deltaText || '');
     if (next.length <= maxChars) return next;
     return `${next.slice(0, maxChars)}\n… [内存缓冲已达安全上限]`;
+}
+
+export function appendCardText(card, delta) {
+    const previous = card.text || '';
+    const addition = String(delta || '');
+    const next = appendBoundedInMemoryText(previous, addition);
+    const state = card.renderState?.previewBytes;
+    if (state?.text === previous && previous.length + addition.length <= UI_BUFFER_CAPS.maxInMemoryFieldChars) {
+        trackPreviewBytes(state, next, UI_BUFFER_CAPS.maxCardStreamingBytes, true);
+    }
+    card.text = next;
 }
 
 /**
@@ -758,7 +980,7 @@ export function formatToolApprovalInspectorDetails(node, {expanded = false} = {}
         } else {
             const cappedPrimary = formatDisplayBufferWithCap(primaryTargetText, {
                 maxDisplayBytes: UI_BUFFER_CAPS.maxToolDetailDisplayBytes,
-                expanded: Boolean(expanded),
+                expanded: Boolean(expanded || isAwaiting),
             });
             summaryText = cappedPrimary.displayText;
             isSummaryTruncated = cappedPrimary.isTruncatedForUi;
@@ -1517,20 +1739,18 @@ export function deriveUnifiedTurnRuntimeState({
         ? activeTurn.pendingApprovals.size
         : Number(turnController?.pendingApprovalCount || 0);
 
-    const toolNodes = Array.isArray(card?.toolNodes) ? card.toolNodes : [];
-    const cardRunningNodes = toolNodes.filter(n => n && n.status === 'running');
-    const cardAwaitingNodes = toolNodes.filter(
-        n => n && (n.status === 'pending_approval' || n.status === 'sending_approval')
-    );
-    const firstAwaiting = cardAwaitingNodes[0] || null;
-    const lastRunning = cardRunningNodes[cardRunningNodes.length - 1] || null;
+    const trace = getToolTraceIndex(card);
+    const cardRunningNodes = trace ? trace.running : new Set();
+    const cardAwaitingNodes = trace ? trace.pending : new Set();
+    const firstAwaiting = cardAwaitingNodes.values().next().value;
+    const lastRunning = trace?.lastRunning;
 
-    const hasPendingApproval = tcPendingApprovalCount > 0 || cardAwaitingNodes.length > 0;
+    const hasPendingApproval = tcPendingApprovalCount > 0 || cardAwaitingNodes.size > 0;
     let phase = 'ready';
     if (hasPendingApproval) {
         phase = 'waiting_approval';
     } else if (tcBusy) {
-        phase = (tcState === 'starting' && tcActiveToolCount === 0 && cardRunningNodes.length === 0)
+        phase = (tcState === 'starting' && tcActiveToolCount === 0 && cardRunningNodes.size === 0)
             ? 'sending'
             : 'executing';
     } else if (saveWarning && !connectionError) {
@@ -1542,9 +1762,9 @@ export function deriveUnifiedTurnRuntimeState({
     }
 
     const inSync = !turnController || !card || (
-        cardRunningNodes.length === tcActiveToolCount &&
-        cardAwaitingNodes.length === tcPendingApprovalCount &&
-        Boolean(card.activeTool) === (cardRunningNodes.length > 0 || cardAwaitingNodes.length > 0)
+        cardRunningNodes.size === tcActiveToolCount &&
+        cardAwaitingNodes.size === tcPendingApprovalCount &&
+        Boolean(card.activeTool) === (cardRunningNodes.size > 0 || cardAwaitingNodes.size > 0)
     );
 
     return {
@@ -1552,8 +1772,8 @@ export function deriveUnifiedTurnRuntimeState({
         busy: tcBusy,
         turnState: tcState,
         hasPendingApproval,
-        pendingApprovalCount: Math.max(tcPendingApprovalCount, cardAwaitingNodes.length),
-        activeToolCount: Math.max(tcActiveToolCount, cardRunningNodes.length),
+        pendingApprovalCount: Math.max(tcPendingApprovalCount, cardAwaitingNodes.size),
+        activeToolCount: Math.max(tcActiveToolCount, cardRunningNodes.size),
         pendingToolName: firstAwaiting?.toolName || '',
         pendingIsQuestion: Boolean(firstAwaiting?.isQuestion),
         activeToolName: lastRunning?.toolName || '',

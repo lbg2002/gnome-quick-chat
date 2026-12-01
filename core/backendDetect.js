@@ -1266,8 +1266,18 @@ function emptyCatalogSkeleton(effectiveBackend) {
  * Zero-I/O synchronous peek into the sanitized local model catalog cache so opening the
  * panel or model picker renders cached models immediately without touching disk (Stage D4).
  */
-export function peekCachedBackendCatalog(effectiveBackend) {
-    const key = `catalog:${effectiveBackend}`;
+function backendCatalogKey(backend, dshPath = '') {
+    if (backend !== 'dsh') return `catalog:${backend}`;
+    const path = String(dshPath || '').trim();
+    const expanded = /^[~$]/.test(path) ? expandHomePath(path, GLib.get_home_dir()) : path;
+    // Parent components may traverse a symlink, so preserve their identity.
+    const normalized = expanded.startsWith('/') && !expanded.split('/').includes('..')
+        ? GLib.canonicalize_filename(expanded, null) : expanded;
+    return `catalog:dsh:${normalized}`;
+}
+
+export function peekCachedBackendCatalog(effectiveBackend, {dshPath = ''} = {}) {
+    const key = backendCatalogKey(effectiveBackend, dshPath);
     const cached = backendCatalogCache.peek(key);
     if (cached.hit && cached.value) {
         return {
@@ -1307,7 +1317,7 @@ export async function readDshWebProfilePatchAsync(cancellable = null) {
 export async function loadLocalBackendCatalogAsync(effectiveBackend, {
     forceRefresh = false, dshPath = '', cancellable = null,
 } = {}) {
-    const key = `catalog:${effectiveBackend}`;
+    const key = backendCatalogKey(effectiveBackend, dshPath);
     return backendCatalogCache.getOrLoadAsync(
         key,
         async () => {
@@ -1387,7 +1397,10 @@ export async function loadLocalBackendCatalogAsync(effectiveBackend, {
 }
 
 export function loadLocalBackendCatalog(effectiveBackend) {
-    const key = `catalog:${effectiveBackend}`;
+    if (effectiveBackend === 'dsh') {
+        return sanitizeProviderCatalogSecrets(peekCachedBackendCatalog(effectiveBackend));
+    }
+    const key = backendCatalogKey(effectiveBackend);
     const cached = backendCatalogCache.peek(key);
     if (cached.hit && !cached.stale && cached.value) {
         return cached.value;
@@ -1417,8 +1430,6 @@ export function loadLocalBackendCatalog(effectiveBackend) {
             defaultProviderId: cat.defaultProvider || 'openai',
             defaultModelId: cat.defaultModel || '',
         });
-    } else if (effectiveBackend === 'dsh') {
-        result = sanitizeProviderCatalogSecrets(makeDshModelCatalog());
     } else {
         result = sanitizeProviderCatalogSecrets(emptyCatalogSkeleton(effectiveBackend));
     }

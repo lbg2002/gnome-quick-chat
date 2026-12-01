@@ -335,7 +335,16 @@
 }
 
 .qc-seg-btn-dim {
-    opacity: 0.48;
+}
+
+.qc-recent-session-btn:insensitive,
+.qc-recent-session-btn:insensitive .qc-recent-session-meta {
+    color: #8b8a87;
+}
+
+.qc-light .qc-recent-session-btn:insensitive,
+.qc-light .qc-recent-session-btn:insensitive .qc-recent-session-meta {
+    color: #77767b;
 }
 
 .qc-seg-btn:focus {
@@ -849,7 +858,8 @@
     background-color: rgba(0, 0, 0, 0.15);
 }
 
-.qc-copy-btn:insensitive {
+.qc-copy-btn:insensitive,
+.qc-card-action-btn:insensitive {
     opacity: 0.42;
 }
 
@@ -861,12 +871,117 @@
     border-color: #3584e4;
 }
 
-.qc-copy-btn.qc-copied {
+.qc-card-action-btn,
+.qc-memory-pill,
+.qc-task-choice-btn {
+    padding: 3px 9px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    font-size: 0.78em;
+    font-weight: 600;
+}
+
+.qc-card-action-btn {
+    background-color: transparent;
+    color: rgba(255, 255, 255, 0.52);
+}
+
+.qc-light .qc-card-action-btn {
+    color: rgba(0, 0, 0, 0.48);
+}
+
+.qc-card-action-btn:hover,
+.qc-card-action-btn:focus,
+.qc-memory-pill:hover,
+.qc-memory-pill:focus {
+    background-color: rgba(255, 255, 255, 0.09);
+    color: rgba(255, 255, 255, 0.90);
+}
+
+.qc-light .qc-card-action-btn:hover,
+.qc-light .qc-card-action-btn:focus,
+.qc-light .qc-memory-pill:hover,
+.qc-light .qc-memory-pill:focus {
+    background-color: rgba(0, 0, 0, 0.07);
+    color: rgba(0, 0, 0, 0.85);
+}
+
+.qc-reply-details {
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    padding-top: 6px;
+    margin-top: 4px;
+    spacing: 6px;
+}
+
+.qc-light .qc-reply-details {
+    border-color: rgba(0, 0, 0, 0.08);
+}
+
+.qc-memory-pill {
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.06);
+    color: rgba(255, 255, 255, 0.72);
+}
+
+.qc-light .qc-memory-pill {
+    background-color: rgba(0, 0, 0, 0.05);
+    color: rgba(0, 0, 0, 0.68);
+}
+
+.qc-memory-sources,
+.qc-task-progress {
+    font-size: 0.82em;
+    color: rgba(255, 255, 255, 0.62);
+}
+
+.qc-light .qc-memory-sources,
+.qc-light .qc-task-progress {
+    color: rgba(0, 0, 0, 0.56);
+}
+
+.qc-task-choice-btn {
+    padding: 5px 10px;
+    border-color: rgba(255, 255, 255, 0.12);
+    background-color: rgba(255, 255, 255, 0.04);
+}
+
+.qc-light .qc-task-choice-btn {
+    border-color: rgba(0, 0, 0, 0.12);
+    background-color: rgba(0, 0, 0, 0.03);
+}
+
+.qc-task-choice-btn:hover,
+.qc-task-choice-btn:focus {
+    background-color: rgba(98, 160, 234, 0.14);
+    border-color: rgba(98, 160, 234, 0.55);
+}
+
+.qc-light .qc-task-choice-btn:hover,
+.qc-light .qc-task-choice-btn:focus {
+    background-color: rgba(53, 132, 228, 0.10);
+    border-color: rgba(53, 132, 228, 0.50);
+}
+
+.qc-card-action-btn:focus,
+.qc-memory-pill:focus,
+.qc-task-choice-btn:focus {
+    border-color: #62a0ea;
+}
+
+.qc-light .qc-card-action-btn:focus,
+.qc-light .qc-memory-pill:focus,
+.qc-light .qc-task-choice-btn:focus {
+    border-color: #1c71d8;
+}
+
+.qc-copy-btn.qc-copied,
+.qc-card-action-btn.qc-copied {
     background-color: rgba(46, 194, 126, 0.26);
     color: #57e389;
 }
 
-.qc-light .qc-copy-btn.qc-copied {
+.qc-light .qc-copy-btn.qc-copied,
+.qc-light .qc-card-action-btn.qc-copied {
     background-color: rgba(46, 194, 126, 0.20);
     color: #1b8553;
 }
@@ -878,7 +993,6 @@
 
 .qc-message-text {
     font-size: 0.95em;
-    line-height: 1.45;
     min-width: 0;
 }
 
@@ -1315,12 +1429,14 @@
 
 .qc-code-header {
     padding: 4px 9px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     background-color: rgba(255, 255, 255, 0.05);
     border-radius: 9px 9px 0 0;
     spacing: 6px;
 }
 
 .qc-light .qc-code-header {
+    border-bottom-color: rgba(0, 0, 0, 0.08);
     background-color: rgba(0, 0, 0, 0.05);
 }
 
@@ -1336,11 +1452,69 @@
 }
 
 .qc-code-text {
-    padding: 8px 10px;
+    padding: 10px 12px;
     font-family: monospace;
     font-size: 0.88em;
     min-width: 0;
 }
+
+.qc-table-card {
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    background-color: rgba(0, 0, 0, 0.26);
+    min-width: 0;
+}
+
+.qc-table-header {
+    padding: 4px 9px;
+    spacing: 6px;
+    border-radius: 9px 9px 0 0;
+    background-color: rgba(255, 255, 255, 0.06);
+}
+
+.qc-table-title {
+    font-size: 0.78em;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.72);
+}
+
+.qc-table-scroll,
+.qc-table-grid {
+    min-width: 0;
+}
+
+.qc-table-cell {
+    padding: 6px 9px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+    font-size: 0.93em;
+}
+
+.qc-table-header-cell {
+    font-weight: 700;
+    background-color: rgba(255, 255, 255, 0.06);
+}
+
+.qc-table-row-even { background-color: rgba(255, 255, 255, 0.035); }
+.qc-table-row-odd { background-color: transparent; }
+.qc-align-left { text-align: left; }
+.qc-align-center { text-align: center; }
+.qc-align-right { text-align: right; }
+.qc-table-cell-wide { min-width: 135px; }
+
+.qc-light .qc-table-card {
+    border-color: rgba(0, 0, 0, 0.10);
+    background-color: rgba(0, 0, 0, 0.035);
+}
+
+.qc-light .qc-table-header,
+.qc-light .qc-table-header-cell {
+    background-color: rgba(0, 0, 0, 0.055);
+}
+
+.qc-light .qc-table-title { color: rgba(0, 0, 0, 0.70); }
+.qc-light .qc-table-cell { border-color: rgba(0, 0, 0, 0.09); }
+.qc-light .qc-table-row-even { background-color: rgba(0, 0, 0, 0.025); }
 
 /* Input Row */
 .qc-input-row {
@@ -1662,65 +1836,245 @@
     color: #ffffff;
 }
 
-/* Capsule: transparent, non-modal, compact command pill and gradual waterfall.
- * Bounded surface size (not a full-screen reactive overlay).
- */
+/* Floating capsule */
 .qc-capsule-root {
-    spacing: 12px;
-    padding: 7px 8px 12px;
-    border-radius: 23px;
-    background-color: rgba(14, 19, 30, 0.58);
-    border: 1px solid rgba(158, 205, 255, 0.26);
-    box-shadow: 0 14px 52px rgba(0, 0, 0, 0.40);
-}
-.qc-capsule-pill {
+    background-color: rgba(36, 36, 36, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 20px;
+    padding: 8px 10px 10px;
     spacing: 8px;
-    padding: 5px 7px 5px 14px;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.42);
+}
+
+.qc-capsule-pill {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 999px;
-    background-color: rgba(33, 43, 60, 0.66);
-    border: 1px solid rgba(128, 190, 255, 0.25);
+    padding: 4px 6px 4px 12px;
+    spacing: 8px;
 }
+
 .qc-capsule-glyph {
-    font-size: 1.35em;
-    color: #7dd3fc;
+    icon-size: 16px;
+    color: #62a0ea;
 }
+
 .qc-capsule-input {
-    padding: 9px 3px;
+    color: rgba(255, 255, 255, 0.94);
+    font-size: 0.98em;
+    padding: 7px 2px;
     border-radius: 12px;
     background-color: transparent;
-    color: #f0f7ff;
-    font-size: 1.02em;
-    border: none;
+    border: 1px solid transparent;
+    caret-color: #ffffff;
     box-shadow: none;
 }
+
+.qc-capsule-input StLabel.hint-text {
+    color: rgba(255, 255, 255, 0.66);
+}
+
+.qc-capsule-input:focus {
+    border-color: #62a0ea;
+}
+
 .qc-capsule-control {
-    min-width: 29px;
     padding: 5px 7px;
+    border: 1px solid transparent;
     border-radius: 999px;
+    background-color: transparent;
+    color: rgba(255, 255, 255, 0.76);
+}
+
+.qc-capsule-control StIcon {
+    icon-size: 16px;
+}
+
+.qc-capsule-control:hover {
     background-color: rgba(255, 255, 255, 0.10);
-    color: rgba(235, 245, 255, 0.9);
-    font-size: 1.03em;
 }
-.qc-capsule-control:hover { background-color: rgba(125, 211, 252, 0.26); }
+
+.qc-capsule-control:focus {
+    border-color: #62a0ea;
+}
+
 .qc-capsule-waterfall {
-    spacing: 9px;
-    padding: 5px 18px 12px;
-    border-radius: 15px;
-    background-color: rgba(15, 23, 42, 0.26);
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 14px;
+    padding: 8px 12px 10px;
+    spacing: 6px;
 }
+
+.qc-capsule-response-header {
+    spacing: 6px;
+}
+
+.qc-capsule-copy {
+    padding: 2px 7px;
+    font-size: 0.78em;
+}
+
 .qc-capsule-state {
     font-size: 0.78em;
-    color: rgba(153, 218, 255, 0.86);
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.62);
 }
+
 .qc-capsule-answer-scroll {
     padding: 4px;
 }
+
 .qc-capsule-answer {
-    font-size: 0.96em;
-    line-height: 1.5;
-    color: rgba(242, 248, 255, 0.96);
+    font-size: 0.93em;
+    color: rgba(255, 255, 255, 0.92);
+}
+
+.qc-capsule-root.qc-light {
+    background-color: rgba(250, 250, 250, 0.96);
+    border-color: rgba(0, 0, 0, 0.12);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.15);
+}
+
+.qc-capsule-root.qc-light .qc-capsule-pill {
+    background-color: rgba(0, 0, 0, 0.045);
+    border-color: rgba(0, 0, 0, 0.08);
+}
+
+.qc-capsule-root.qc-light .qc-capsule-glyph {
+    color: #3584e4;
+}
+
+.qc-capsule-root.qc-light .qc-capsule-input,
+.qc-capsule-root.qc-light .qc-capsule-answer {
+    color: #1e1e1e;
+}
+
+.qc-capsule-root.qc-light .qc-capsule-input {
+    caret-color: #1e1e1e;
+}
+
+.qc-capsule-root.qc-light .qc-capsule-input StLabel.hint-text {
+    color: rgba(0, 0, 0, 0.61);
+}
+
+.qc-capsule-root.qc-light .qc-capsule-input:focus {
+    border-color: #1c71d8;
+}
+
+.qc-capsule-root.qc-light .qc-capsule-waterfall {
+    background-color: rgba(0, 0, 0, 0.035);
+    border-color: rgba(0, 0, 0, 0.06);
+}
+
+.qc-capsule-root.qc-light .qc-capsule-state {
+    color: rgba(0, 0, 0, 0.56);
+}
+
+.qc-capsule-root.qc-light .qc-capsule-control {
+    color: rgba(0, 0, 0, 0.68);
+}
+
+.qc-capsule-root.qc-light .qc-capsule-control:hover {
+    background-color: rgba(0, 0, 0, 0.07);
+}
+
+.qc-capsule-root.qc-light .qc-capsule-control:focus {
+    border-color: #3584e4;
+}
+
+.qc-capsule-control.qc-copied {
+    background-color: rgba(46, 194, 126, 0.26);
+    color: #57e389;
+}
+
+.qc-capsule-root.qc-light .qc-capsule-control.qc-copied {
+    background-color: rgba(46, 194, 126, 0.20);
+    color: #1b8553;
 }
 
 .qc-approval-scroll {
     max-height: 240px;
+}
+
+.qc-recent-sessions {
+    spacing: 2px;
+    padding: 4px 0 0;
+}
+
+.qc-recent-session-btn {
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 8px;
+    color: #f6f5f4;
+}
+
+.qc-recent-session-btn > StBoxLayout {
+    spacing: 8px;
+}
+
+.qc-recent-session-title {
+    font-size: 0.92em;
+}
+
+.qc-recent-session-meta {
+    color: #c0bfbc;
+    font-size: 0.84em;
+    text-align: right;
+}
+
+.qc-recent-session-btn:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+}
+
+.qc-recent-session-btn:focus {
+    border-color: #62a0ea;
+}
+
+.qc-light .qc-recent-session-btn {
+    color: #241f31;
+}
+
+.qc-light .qc-recent-session-meta {
+    color: #5e5c64;
+}
+
+.qc-light .qc-recent-session-btn:hover {
+    background-color: rgba(0, 0, 0, 0.08);
+}
+
+.qc-light .qc-recent-session-btn:focus {
+    border-color: #1c71d8;
+}
+
+.qc-recent-session-btn:insensitive,
+.qc-light .qc-recent-session-btn:insensitive {
+    background-color: transparent;
+    border-color: transparent;
+    opacity: 0.48;
+}
+
+.qc-capsule-control.qc-capsule-stop-btn {
+    padding: 3px 6px;
+    color: #ffb0ad;
+}
+
+.qc-capsule-control.qc-capsule-stop-btn:hover {
+    background-color: rgba(255, 176, 173, 0.14);
+}
+
+.qc-capsule-root.qc-light .qc-capsule-control.qc-capsule-stop-btn {
+    color: #a51d2d;
+}
+
+.qc-capsule-root.qc-light .qc-capsule-control.qc-capsule-stop-btn:hover {
+    background-color: rgba(165, 29, 45, 0.10);
+}
+
+.qc-capsule-control.qc-capsule-stop-btn:focus {
+    border-color: #ffb0ad;
+}
+
+.qc-capsule-root.qc-light .qc-capsule-control.qc-capsule-stop-btn:focus {
+    border-color: #a51d2d;
 }

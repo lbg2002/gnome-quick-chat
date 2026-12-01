@@ -62,6 +62,7 @@ export function createMockGLib() {
             return filtered;
         },
         build_filenamev: parts => path.join(...parts.map(String)),
+        canonicalize_filename: (p, base) => path.resolve(base ?? process.cwd(), p),
         path_get_dirname: p => path.dirname(String(p || '')),
         path_get_basename: p => path.basename(String(p || '')),
         uuid_string_random: () => crypto.randomUUID(),
@@ -955,6 +956,74 @@ export function createMockGio() {
     };
 }
 
+class MockActor {
+    constructor(properties = {}) {
+        Object.assign(this, properties);
+        this.children = [];
+        if (this.layout_manager) this.layout_manager.container = this;
+    }
+
+    add_child(actor) {
+        this.children.push(actor);
+        actor.parent = this;
+    }
+
+    insert_child_below(actor, sibling) {
+        this.children.splice(this.children.indexOf(sibling), 0, actor);
+        actor.parent = this;
+    }
+
+    remove_child(actor) {
+        this.children = this.children.filter(child => child !== actor);
+        actor.parent = null;
+    }
+
+    get_parent() { return this.parent ?? null; }
+    set_child(actor) { this.destroy_all_children(); this.add_child(actor); }
+    destroy_all_children() { for (const actor of [...this.children]) actor.destroy(); }
+
+    destroy() {
+        this.destroy_all_children();
+        this.parent?.remove_child(this);
+        this.destroyed = true;
+    }
+}
+
+class MockLabel extends MockActor {
+    constructor(properties) {
+        super(properties);
+        this.clutter_text = {
+            set_markup: markup => {
+                this.markup = markup;
+                this.markupWrites = (this.markupWrites ?? 0) + 1;
+            },
+            set_attributes() {},
+        };
+    }
+}
+
+class MockGridLayout {
+    set_column_spacing(value) { this.columnSpacing = value; }
+    set_row_spacing(value) { this.rowSpacing = value; }
+    set_column_homogeneous(value) { this.columnHomogeneous = value; }
+
+    attach(actor, col, row, width, height) {
+        actor.gridPosition = {col, row, width, height};
+        this.container.add_child(actor);
+    }
+
+    attach_next_to(actor, sibling, side, width, height) {
+        const {col, row, width: siblingWidth, height: siblingHeight} = sibling.gridPosition;
+        const [nextCol, nextRow] = {
+            0: [col - width, row],
+            1: [col + siblingWidth, row],
+            2: [col, row - height],
+            3: [col, row + siblingHeight],
+        }[side];
+        this.attach(actor, nextCol, nextRow, width, height);
+    }
+}
+
 export function registerGiMocks() {
     if (hooksRegistered) return;
     hooksRegistered = true;
@@ -967,6 +1036,7 @@ export function registerGiMocks() {
         ModifierType: {SHIFT_MASK: 1, CONTROL_MASK: 4},
         ActorAlign: {START: 1, CENTER: 2, END: 3, FILL: 0},
         Orientation: {HORIZONTAL: 0, VERTICAL: 1},
+        GridLayout: MockGridLayout,
     };
     globalThis.__qcMockSt = {
         ClipboardType: {CLIPBOARD: 0},
@@ -976,13 +1046,22 @@ export function registerGiMocks() {
                 set_text: () => {},
             }),
         },
-        BoxLayout: class {},
-        Button: class {},
-        Label: class {},
+        BoxLayout: class extends MockActor {},
+        Button: class extends MockActor {},
+        Label: MockLabel,
         Entry: class {},
-        ScrollView: class {},
-        Widget: class {},
+        ScrollView: class extends MockActor {},
+        Widget: class extends MockActor {},
+        PolicyType: {NEVER: 0, AUTOMATIC: 1},
         Icon: class {},
+    };
+    globalThis.__qcMockPango = {
+        Alignment: {LEFT: 0, CENTER: 1, RIGHT: 2},
+        WrapMode: {WORD_CHAR: 2},
+        EllipsizeMode: {NONE: 0, END: 3},
+        AttrList: class { insert() {} },
+        attr_line_height_new: height => ({height}),
+        parse_markup: () => [true],
     };
     globalThis.__qcMockSoup = {
         Session: class {
@@ -1276,6 +1355,12 @@ export function registerGiMocks() {
             if (specifier.startsWith('gi://Soup')) {
                 return {
                     url: `data:text/javascript,${encodeURIComponent('export default globalThis.__qcMockSoup;')}`,
+                    shortCircuit: true,
+                };
+            }
+            if (specifier.startsWith('gi://Pango')) {
+                return {
+                    url: `data:text/javascript,${encodeURIComponent('export default globalThis.__qcMockPango;')}`,
                     shortCircuit: true,
                 };
             }

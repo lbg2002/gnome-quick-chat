@@ -36,6 +36,19 @@ import {attachTurnWatchdog} from '../runtime/processManager.js';
 const Encoder = new TextEncoder();
 const Decoder = new TextDecoder('utf-8');
 
+async function waitForModels(promise, cancellable) {
+    if (!cancellable) return promise;
+    let signalId = 0;
+    const cancelled = new Promise((_, reject) => {
+        signalId = cancellable.connect(() => reject(new Error('Operation was cancelled')));
+    });
+    try {
+        return await Promise.race([promise, cancelled]);
+    } finally {
+        if (signalId) cancellable.disconnect(signalId);
+    }
+}
+
 function createLinkedCancellable(...parents) {
     const child = new Gio.Cancellable();
     const cleanups = [];
@@ -317,7 +330,9 @@ export class OpenAIAdapter extends BaseBackendAdapter {
         this._httpSession = null;
         this._modelsCancellable = null;
         this._modelsRequestSeq = 0;
+        this._inflightModels = null;
         this._configGeneration = 0;
+        this._apiKeyGeneration = 0;
         this._endpointKey = '';
         this._userConfiguredModelId = '';
         this._hasExplicitUserModel = false;
@@ -414,8 +429,19 @@ export class OpenAIAdapter extends BaseBackendAdapter {
 
     updateApiKey(apiKey) {
         const clean = String(apiKey || '').trim();
+        const prev = String(this._runtime?.apiKey ?? this._config?.openaiApiKey ?? '').trim();
         if (this._config) this._config.openaiApiKey = clean;
         if (this._runtime) this._runtime.apiKey = clean;
+        if (clean !== prev) {
+            this._apiKeyGeneration += 1;
+            this._modelsRequestSeq += 1;
+            if (this._inflightModels && !this._inflightModels.cancellable.is_cancelled()) {
+                try { this._inflightModels.cancellable.cancel(); } catch (_) {}
+            }
+            this._inflightModels = null;
+            try { this._modelsCancellable?.cancel?.(); } catch (_) {}
+            this._modelsCancellable = null;
+        }
     }
 
     /**
@@ -450,6 +476,10 @@ export class OpenAIAdapter extends BaseBackendAdapter {
 
         if (endpointChanged || configGeneration !== undefined) {
             this._modelsRequestSeq += 1;
+            if (this._inflightModels && !this._inflightModels.cancellable.is_cancelled()) {
+                try { this._inflightModels.cancellable.cancel(); } catch (_) {}
+            }
+            this._inflightModels = null;
             try { this._modelsCancellable?.cancel?.(); } catch (_) {}
             this._modelsCancellable = null;
         }
@@ -504,44 +534,76 @@ export class OpenAIAdapter extends BaseBackendAdapter {
         if (!this._httpSession || this._disposed) {
             throw new Error('OpenAI HTTP 会话已关闭');
         }
+        if (cancellable?.is_cancelled?.()) {
+            throw new Error('Operation was cancelled');
+        }
         if (configGeneration !== undefined) {
             this._configGeneration = Number(configGeneration);
         }
 
-        const currentEndpointKey = this._resolveCurrentEndpointKey();
-        if (currentEndpointKey !== this._endpointKey) {
-            this._endpointKey = currentEndpointKey;
-            try { this._modelsCancellable?.cancel?.(); } catch (_) {}
-            this._modelsCancellable = null;
-        } else if (forceRefresh && this._modelsCancellable) {
-            try { this._modelsCancellable.cancel(); } catch (_) {}
-            this._modelsCancellable = null;
-        }
-
-        const reqSeq = ++this._modelsRequestSeq;
+        const reqEndpointKey = this._resolveCurrentEndpointKey();
+        this._endpointKey = reqEndpointKey;
         const reqClientGen = this._clientGeneration;
         const reqConfigGen = this._configGeneration;
-        const reqEndpointKey = this._endpointKey;
-
-        const internalModelsCancellable = new Gio.Cancellable();
-        this._modelsCancellable = internalModelsCancellable;
-        const linked = createLinkedCancellable(cancellable, internalModelsCancellable);
-
+        const reqApiKeyGen = this._apiKeyGeneration;
         const userPreferredModel = this._hasExplicitUserModel
             ? this._userConfiguredModelId
             : String(this._runtime?.modelId || '').trim();
+        const active = this._inflightModels;
+        const matchesActive = Boolean(
+            active &&
+            !active.cancellable.is_cancelled() &&
+            active.reqEndpointKey === reqEndpointKey &&
+            active.reqConfigGen === reqConfigGen &&
+            active.reqClientGen === reqClientGen &&
+            active.reqApiKeyGen === reqApiKeyGen &&
+            active.maxBytes === maxBytes &&
+            active.userPreferredModel === userPreferredModel
+        );
+        if (!forceRefresh && matchesActive) {
+            return waitForModels(active.promise, cancellable);
+        }
+
+        const reqSeq = ++this._modelsRequestSeq;
+        this._modelsCancellable?.cancel();
+        const internalModelsCancellable = new Gio.Cancellable();
+        this._modelsCancellable = internalModelsCancellable;
+        const request = {
+            reqEndpointKey, reqConfigGen, reqClientGen, reqApiKeyGen, maxBytes, userPreferredModel,
+            cancellable: internalModelsCancellable,
+            promise: null,
+            replacedBy: null,
+        };
+        if (forceRefresh && matchesActive && active) {
+            active.replacedBy = request;
+        }
+        this._inflightModels = request;
+        request.promise = this._fetchModels(request, reqSeq).then(res => {
+            if (res?.stale && request.replacedBy) {
+                return request.replacedBy.promise;
+            }
+            return res;
+        }).finally(() => {
+            if (this._inflightModels === request) this._inflightModels = null;
+            if (this._modelsCancellable === internalModelsCancellable) this._modelsCancellable = null;
+        });
+        return waitForModels(request.promise, cancellable);
+    }
+
+    async _fetchModels({
+        reqEndpointKey, reqConfigGen, reqClientGen, reqApiKeyGen, maxBytes, userPreferredModel, cancellable,
+    }, reqSeq) {
         const modelsUrl = this._runtime?.modelsUrl || '';
         const apiKey = this._runtime?.apiKey || '';
 
         const msg = Soup.Message.new('GET', modelsUrl);
         if (!msg) {
-            linked.dispose();
             throw new Error(`无效的接口地址：${modelsUrl}`);
         }
         const redirectGuardState = {blockedError: null, policy: null, strippedAuth: false, signalIds: []};
         attachCrossOriginRedirectGuard(msg, modelsUrl, {
             method: 'GET',
-            cancellable: linked.cancellable,
+            cancellable,
             state: redirectGuardState,
         });
         const headers = msg.get_request_headers();
@@ -556,7 +618,7 @@ export class OpenAIAdapter extends BaseBackendAdapter {
                 msg,
                 {
                     maxBytes,
-                    cancellable: linked.cancellable,
+                    cancellable,
                     redirectGuardState,
                 }
             );
@@ -566,13 +628,14 @@ export class OpenAIAdapter extends BaseBackendAdapter {
                 maxResponseBytes: maxBytes,
             });
 
-            // R9.2: Verify adapter lifecycle, client/config generation, and endpoint identity before applying
+            // R9.2: Verify adapter lifecycle, client/config/key generation, and endpoint identity before applying
             const isStale = Boolean(
                 this._disposed ||
-                linked.cancellable.is_cancelled?.() ||
+                cancellable.is_cancelled?.() ||
                 reqSeq !== this._modelsRequestSeq ||
                 reqClientGen !== this._clientGeneration ||
                 reqConfigGen !== this._configGeneration ||
+                reqApiKeyGen !== this._apiKeyGeneration ||
                 reqEndpointKey !== this._resolveCurrentEndpointKey()
             );
             if (isStale) {
@@ -640,6 +703,7 @@ export class OpenAIAdapter extends BaseBackendAdapter {
                     reqSeq !== this._modelsRequestSeq ||
                     reqClientGen !== this._clientGeneration ||
                     reqConfigGen !== this._configGeneration ||
+                    reqApiKeyGen !== this._apiKeyGeneration ||
                     reqEndpointKey !== this._resolveCurrentEndpointKey()
                 )
             ) {
@@ -654,11 +718,6 @@ export class OpenAIAdapter extends BaseBackendAdapter {
             const rawErr = redirectGuardState.blockedError || e;
             const cleanMsg = redactSensitiveText(rawErr?.message || String(rawErr), {apiKey, maxChars: 240});
             throw new Error(cleanMsg);
-        } finally {
-            linked.dispose();
-            if (this._modelsCancellable === internalModelsCancellable) {
-                this._modelsCancellable = null;
-            }
         }
     }
 
@@ -761,6 +820,7 @@ export class OpenAIAdapter extends BaseBackendAdapter {
             initialTimeoutSec: resolvedTimeouts.connectTimeoutSec,
             initialMessage: `连接 OpenAI 接口超时（${resolvedTimeouts.connectTimeoutSec}s）`,
             totalTurnTimeoutSec: resolvedTimeouts.totalTurnTimeoutSec,
+            initialPhase: 'connect',
         });
 
         let modelId;
@@ -1130,9 +1190,11 @@ export class OpenAIAdapter extends BaseBackendAdapter {
             }
 
             let sawFirstPayloadChunk = false;
+            let lastSemanticFinishReason = '';
             turn.setWatchdogPhase?.(
                 resolvedTimeouts.firstByteTimeoutSec,
-                `等待模型首字响应超时（${resolvedTimeouts.firstByteTimeoutSec}s）`
+                `等待模型首字响应超时（${resolvedTimeouts.firstByteTimeoutSec}s）`,
+                'first_byte'
             );
 
             const readSseChunks = () => {
@@ -1216,18 +1278,30 @@ export class OpenAIAdapter extends BaseBackendAdapter {
                         return;
                     }
 
-                    if (!sawFirstPayloadChunk) {
+                    const isFirstPayloadChunk = !sawFirstPayloadChunk;
+                    if (isFirstPayloadChunk) {
                         sawFirstPayloadChunk = true;
                         turn.setWatchdogPhase?.(
                             resolvedTimeouts.streamIdleTimeoutSec,
-                            `流式响应空闲超时（${resolvedTimeouts.streamIdleTimeoutSec}s）`
+                            `流式响应空闲超时（${resolvedTimeouts.streamIdleTimeoutSec}s）`,
+                            'stream_idle'
                         );
-                    } else {
-                        turn.resetWatchdog?.();
                     }
 
                     const parsedEvents = sseParser.pushBytes(rawChunk);
                     if (!applyParsedSseEvents(parsedEvents)) return;
+                    const hasSemanticProgress = parsedEvents.some(event => {
+                        if (!event || event.type !== 'delta') return false;
+                        if (event.textDelta || event.thinkingDelta) return true;
+                        if (event.finishReason && event.finishReason !== lastSemanticFinishReason) {
+                            lastSemanticFinishReason = event.finishReason;
+                            return true;
+                        }
+                        return false;
+                    });
+                    if (!isFirstPayloadChunk && hasSemanticProgress) {
+                        turn.resetWatchdog?.();
+                    }
                     readSseChunks();
                 });
             };

@@ -26,13 +26,18 @@ import {
 import {supportsDshSdk} from './runtime/dshSdk.js';
 import {UNCONFIGURED_BACKEND_MESSAGE} from './core/configMigration.js';
 import {
+    APP_DIR_NAME,
     cleanupStaleRuntimeFiles,
+    cleanupStaleRuntimeFilesAsync,
+    getPrivateRuntimeBaseDir,
     getUserSpecialDirs,
     isDshWriteWorkspace,
     removeFileQuietly,
 } from './core/paths.js';
 import {inspectEndpointSecurity} from './core/secretPolicy.js';
-import {excerptMemoryNote, MarkdownMemory, MemoryEditError} from './core/markdownMemory.js';
+import {MarkdownMemory, MemoryEditError} from './core/markdownMemory.js';
+import {containsEmbeddedAttachmentContent} from './core/contextManager.js';
+import {hasExplicitMemoryCommand, memoryIntentOffset, shouldCurateMemory} from './core/memoryPolicy.js';
 import {SessionStore} from './core/sessionStore.js';
 import {TurnController} from './core/turnController.js';
 import {redactSensitiveText, resolveSplitTimeouts} from './runtime/sseParser.js';
@@ -65,7 +70,7 @@ export {
 };
 
 const TASK_GUIDANCE = '当前任务若承接上次的工作，从会话和可用记忆定位目标、已验证的进展和卡点。使用前核实可能变化的线索，保留已完成部分；有两个以上合理候选且无法消歧时，先让用户选择，选择之前不要执行。部分失败时说明已观察到的完成项和卡点，未知结果保持未知。';
-const MEMORY_INSTRUCTIONS = '行动前先查相关记忆。随问会用类似 grep 的关键词匹配检索本地 Markdown 正文。优先读命中片段，需要完整上下文时再读取指定笔记全文。记忆仅供参考，操作以当前请求和授权为准。';
+const MEMORY_INSTRUCTIONS = '行动前先查相关记忆。随问会在本地按主题、标题和正文检索 Markdown 笔记。优先读命中片段，需要完整上下文时再读取指定笔记全文。记忆仅供参考，操作以当前请求和授权为准。';
 
 const MAX_MEMORY_TOOL_CALLS = 8;
 const MAX_MEMORY_TOOL_EVIDENCE_BYTES = 1024;
@@ -73,7 +78,12 @@ const memoryEvidenceEncoder = new TextEncoder();
 
 function observeMemoryTool(job, event, apiKey) {
     const calls = job.toolCalls;
-    if (!calls) return;
+    const approvalOutcome = event.type === 'permission_ack_timeout' || event.timedOut
+        ? 'timed_out' : event.type === 'permission_resolved' && event.decision === 'deny' ? 'denied' : '';
+    if (!['tool_batch_end', 'tool_execution_start', 'tool_execution_end',
+        'permission_request', 'permission_resolved', 'permission_ack_timeout'].includes(event.type)) return;
+    job.observedToolActivity = true;
+    if (!calls || (event.type.startsWith('permission_') && !approvalOutcome)) return;
     if (event.type === 'tool_batch_end') {
         const ids = new Set(Array.isArray(event.toolCallIds) ? event.toolCallIds : []);
         for (const [id, observation] of calls) {
@@ -85,9 +95,12 @@ function observeMemoryTool(job, event, apiKey) {
         }
         return;
     }
-    if (!['tool_execution_start', 'tool_execution_end'].includes(event.type)) return;
-    const id = typeof event.toolCallId === 'string' ? event.toolCallId.trim() : '';
-    if (!id || id.length > 256) return;
+    const rawId = event.toolCallId || (approvalOutcome && event.requestId ? 'approval:' + event.requestId : '');
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!id || id.length > 256) {
+        job.toolEvidenceIncomplete = true;
+        return;
+    }
     let observation = calls.get(id);
     if (!observation) {
         if (calls.size >= MAX_MEMORY_TOOL_CALLS) {
@@ -97,15 +110,16 @@ function observeMemoryTool(job, event, apiKey) {
         observation = {outcome: 'unknown', endObserved: false};
         calls.set(id, observation);
     }
-    if (observation.endObserved) return;
+    if (observation.endObserved && !approvalOutcome) return;
     const rawName = typeof event.toolName === 'string' ? event.toolName : '';
     if (!observation.tool && rawName.length <= 80) {
         const name = redactSensitiveText(rawName, {apiKey, maxChars: 40});
         if (/^[\p{L}][\p{L}\p{N}_.:-]{0,23}$/u.test(name)) observation.tool = name;
     }
-    if (event.type !== 'tool_execution_end') return;
+    if (event.type !== 'tool_execution_end' && !approvalOutcome) return;
     observation.endObserved = true;
-    if (['succeeded', 'failed', 'interrupted'].includes(event.executionOutcome)) observation.outcome = event.executionOutcome;
+    const outcome = approvalOutcome || event.executionOutcome;
+    if (['succeeded', 'failed', 'interrupted', 'denied', 'timed_out'].includes(outcome)) observation.outcome = outcome;
     if (Number.isSafeInteger(event.exitCode)) observation.exitCode = event.exitCode;
 }
 
@@ -123,6 +137,30 @@ function finishMemoryToolEvidence(job) {
     }
     calls.clear();
     return evidence;
+}
+
+const runtimeSweeps = new Map();
+const RUNTIME_SWEEP_COOLDOWN_US = 5 * 60 * 1_000_000;
+
+// Reconnects share a sweep. A single client's cancellation cannot cancel
+// cleanup for another client waiting on the same directory.
+export async function sweepRuntimeFiles(runtimeBaseDir = '') {
+    const base = getPrivateRuntimeBaseDir(runtimeBaseDir);
+    const dir = GLib.build_filenamev([base, APP_DIR_NAME]);
+    const existing = runtimeSweeps.get(dir);
+    if (existing?.pending) return existing.pending;
+    if (existing && GLib.get_monotonic_time() < existing.expiresAt) return;
+
+    const entry = {};
+    runtimeSweeps.set(dir, entry);
+    entry.pending = cleanupStaleRuntimeFilesAsync({runtimeBaseDir: base}).then(result => {
+        if (result.completed) entry.expiresAt = GLib.get_monotonic_time() + RUNTIME_SWEEP_COOLDOWN_US;
+        return result;
+    }).finally(() => {
+        entry.pending = null;
+        if (!entry.expiresAt) runtimeSweeps.delete(dir);
+    });
+    return entry.pending;
 }
 
 const memoryUpdateQueues = new Map();
@@ -621,6 +659,8 @@ export class BackendClient {
         this._adapter = null;
         this._memoryUpdates = new Set();
         this._startupCancellable = null;
+        this._pendingPromptPrep = null;
+        this._abortedPendingTurnIds = new Set();
     }
 
     get adapter() {
@@ -641,7 +681,9 @@ export class BackendClient {
         }
         this._backend = this._runtime.backend;
 
-        this._store = this._createSessionStore(sessionId, sessionDir);
+        const store = this._createSessionStore(sessionId, sessionDir);
+        this._store?.release?.();
+        this._store = store;
 
         this._memory = config.autoMemory ? new MarkdownMemory(workspace) : null;
         this._adapter = this._makeAdapter(config, this._turns, this._store);
@@ -668,6 +710,7 @@ export class BackendClient {
             this._memoryTurn || this._store.hasUnsavedChanges || sessionId === this._sessionId) return false;
         const store = this._createSessionStore(sessionId, this._store.rootDir);
         commitSelection();
+        this._store.release?.();
         this._sessionId = store.sessionId;
         this._store = store;
         this._adapter.setSessionStore(store);
@@ -716,6 +759,7 @@ export class BackendClient {
         const overrides = {mode: 'readonly', dshAutoReview: false, assistantInstructions: '你负责整理随问的 Markdown 记忆。'};
         const adapter = this._makeAdapter({...this._config, ...overrides}, turns, null, true);
         job.stop = () => {
+            job.stop = null;
             const active = turns.activeTurn;
             turns.dispose(proc => terminateTurnProcess(active, proc), files => files.forEach(removeFileQuietly));
             adapter.dispose();
@@ -739,8 +783,7 @@ export class BackendClient {
             return answer;
         } finally {
             if (GLib.MainContext.default().find_source_by_id(deadline)) GLib.source_remove(deadline);
-            job.stop();
-            job.stop = null;
+            job.stop?.();
         }
     }
 
@@ -755,22 +798,44 @@ export class BackendClient {
         const job = this._memoryTurn;
         if (!job || job.turnId !== event.turnId) return;
         if (job.learn && !job.cancelled) observeMemoryTool(job, event, this._runtime.apiKey);
-        if (job.learn && !job.cancelled && event.type === 'message_end') {
+        if (job.learn && !job.attachmentHistory && !job.cancelled && event.type === 'message_end' && !event.partial) {
             const content = event.message?.content || [];
             if (Array.isArray(content)) {
                 job.answer = redactSensitiveText(content.filter(part => part.type === 'text').map(part => part.text).join(''),
                     {apiKey: this._runtime.apiKey, maxChars: 5000});
             }
         }
+        if (event.message && (event.type === 'message_end' || event.type === 'agent_settled')) {
+            const references = event.message.memoryReferences;
+            if (Array.isArray(references)) {
+                job.allowlistedMemoryReferences = [...new Set([
+                    ...(job.allowlistedMemoryReferences || []), ...references.filter(address => job.notes.has(address)),
+                ])];
+            }
+            if (job.learn && !job.taskProgress && event.message.taskProgress) {
+                job.taskProgress = Object.fromEntries(['completed', 'blocked', 'unconfirmed'].map(key => [
+                    key, (Array.isArray(event.message.taskProgress[key]) ? event.message.taskProgress[key] : [])
+                        .slice(0, MAX_MEMORY_TOOL_CALLS).filter(name => typeof name === 'string')
+                        .map(name => redactSensitiveText(name, {apiKey: this._runtime.apiKey, maxChars: 40})),
+                ]));
+            }
+        }
         if (event.type !== 'agent_settled') return;
         this._memoryTurn = null;
         this._store?.clearRemoteSessionId('shared_memory_context');
-        if (job.cancelled || event.status !== 'completed' || event.partial || event.modelMismatch ||
-            !job.learn || !job.snapshot || !job.answer) {
+        const complete = event.status === 'completed' && !event.partial;
+        const incompleteWithEvidence = ['completed', 'failed', 'timed_out', 'interrupted'].includes(event.status) &&
+            Boolean(job.observedToolActivity || job.taskProgress);
+        if (job.cancelled || event.aborted || event.modelMismatch || !job.learn || !job.snapshot ||
+            (!complete && !incompleteWithEvidence)) {
             job.toolCalls?.clear();
             return;
         }
         job.toolEvidence = finishMemoryToolEvidence(job);
+        job.turnStatus = event.status;
+        job.partial = !complete;
+        if (!complete || job.attachmentHistory) job.answer = '';
+        if (!job.hasPolicySignal && !shouldCurateMemory(job)) return;
         this._memoryUpdates.add(job);
         enqueueMemoryUpdate(this._memory.root, () => this._updateMemory(job)).catch(error => {
             if (job.cancelled) return;
@@ -784,21 +849,20 @@ export class BackendClient {
 
     async _updateMemory(job) {
         if (job.cancelled || this._closed) return;
-        const snapshot = await this._memory.snapshot();
+        const {snapshot, notes} = await this._memory.refreshRecallOrSearch(
+            job.snapshot, [...job.notes.keys()], job.userText, this._memorySearchOptions(job));
         if (job.cancelled || this._closed) return;
-        const sameIndex = Object.keys(snapshot.indexes)
-            .every(scope => snapshot.indexes[scope] === job.snapshot.indexes[scope]);
-        const notes = sameIndex
-            ? await this._memory.recall(snapshot, JSON.stringify([...job.notes.keys()]))
-            : await this._searchMemoryNotes(job, snapshot);
         const edits = await this._askMemoryModel([
             '总结可跨会话复用的经验。记下值得保留的操作、指令、适用条件和已经确认的结论，方便下次直接查找。记录用户明确说过的长期偏好，以及可以续接的任务进展。附带资料只供参考。',
             '有纠正就更新原笔记。临时例外、猜测、重复内容、附件正文、凭据和私密信息不要写入。区分助手陈述和工具证据，未确认的结果保持未知。没有新内容返回 []。',
             '仅返回 JSON 数组，每项含 scope（computer 或 project）、name（Markdown 文件名）、markdown（完整 Markdown 文本，删除用 null）。按用户要求遗忘，新增或删除主题时同步更新相对索引链接。只改已提供的文件或新文件，最多六个文件。',
             JSON.stringify({indexes: snapshot.indexes, notes: Object.fromEntries(notes),
-                user: job.userText, assistantReport: job.answer, toolEvidence: job.toolEvidence,
+                user: job.userText, assistantReport: job.answer, turnStatus: job.turnStatus, partial: job.partial,
+                taskProgress: job.attachmentHistory ? undefined : job.taskProgress,
+                toolEvidence: job.attachmentHistory ? [] : job.toolEvidence,
                 toolEvidenceIncomplete: Boolean(job.toolEvidenceIncomplete),
-                previousReferences: job.previousReferences.filter(address => snapshot.notes.has(address))}),
+                previousReferences: job.previousReferences.filter(address => snapshot.notes.has(address)),
+                usedReferences: job.allowlistedMemoryReferences?.filter(address => snapshot.notes.has(address))}),
         ].join('\n'), job);
         const saved = await this._memory.edit(snapshot, notes, edits, () => !job.cancelled && !this._closed);
         if (saved.length) {
@@ -815,27 +879,28 @@ export class BackendClient {
             const updated = names('updated');
             if (updated) messages.push('已更新：' + updated);
             this._memoryNotice(messages.join(' · '), job, 'committed');
-        } else if (!job.cancelled && /^(?:请[，, ]*)?(?:记住|忘记|忘掉|纠正记忆|remember\b|forget\b)/i.test(job.userText)) {
+        } else if (!job.cancelled && job.hasExplicitMemoryCommand) {
             this._memoryNotice('本轮未修改记忆', job, 'unchanged');
         }
     }
 
-    _searchMemoryNotes(job, snapshot) {
-        return this._memory.search(snapshot, job.userText, {
+    _memorySearchOptions(job) {
+        return {
             previousReferences: job.previousReferences,
             isCurrent: () => !job.cancelled && !this._closed,
-        });
+        };
     }
 
     async _prepareMemory(job) {
-        job.snapshot = await this._memory.snapshot();
-        job.notes = await this._searchMemoryNotes(job, job.snapshot);
+        const {snapshot, notes: recalled} = await this._memory.prepareSearch(job.userText, this._memorySearchOptions(job));
+        job.snapshot = snapshot;
+        job.notes = recalled;
         if (!job.notes.size) return '';
         const fullNote = /整篇|全文|完整|\b(?:full|entire)\b/i.test(job.userText) &&
             /笔记|记忆|\.md\b|\b(?:note|memory)\b/i.test(job.userText);
         if (fullNote) job.notes = new Map([...job.notes].slice(0, 1));
         const notes = Object.fromEntries([...job.notes].map(([address, markdown]) =>
-            [address, fullNote ? markdown : excerptMemoryNote(markdown, job.userText)]));
+            [address, fullNote ? markdown : this._memory.excerpt(address, markdown, job.userText)]));
         return '本地 Markdown 检索结果（参考资料）\n' + JSON.stringify(notes);
     }
 
@@ -852,8 +917,11 @@ export class BackendClient {
         try { this._startupCancellable?.cancel?.(); } catch (_) {}
         const startupCancellable = options.cancellable || new Gio.Cancellable();
         this._startupCancellable = startupCancellable;
-        cleanupStaleRuntimeFiles();
         try {
+            if (this._closed || startupCancellable.is_cancelled()) {
+                throw new Error('连接已取消');
+            }
+            sweepRuntimeFiles().catch(() => {});
             const runtime = await resolveBackendRuntimeAsync(config, {
                 cancellable: startupCancellable,
                 forceRefresh: Boolean(options.forceRefresh),
@@ -886,6 +954,14 @@ export class BackendClient {
         this._approvedScopes.clear();
     }
 
+    get backend() {
+        return this._backend;
+    }
+
+    get openAIBaseUrl() {
+        return this._config?.openaiBaseUrl || '';
+    }
+
     updateApiKey(apiKey) {
         const clean = String(apiKey || '').trim();
         if (this._config) this._config.openaiApiKey = clean;
@@ -901,10 +977,47 @@ export class BackendClient {
             throw new Error('服务已关闭');
         }
         const store = this._store;
-        if (store && this._adapter) {
-            await this._adapter.restoreSession(store, this._getSessionContextConfig());
-            if (store !== this._store) throw new Error('会话已切换，请重新操作');
+        const adapter = this._adapter;
+        let promptPrep = null;
+        if (type === 'prompt') {
+            const cleanTurnId = String(fields.turnId || '').trim();
+            promptPrep = {
+                turnId: cleanTurnId,
+                cancelled: Boolean(cleanTurnId && this._abortedPendingTurnIds?.has(cleanTurnId)),
+            };
+            if (cleanTurnId) this._abortedPendingTurnIds?.delete(cleanTurnId);
+            this._pendingPromptPrep = promptPrep;
         }
+        try {
+            const isControlRequest = type === 'abort' || type === 'permission_response' ||
+                type === 'get_models' || type === 'revoke_scopes';
+            if (!isControlRequest && store && adapter) {
+                const restore = adapter.restoreSession;
+                if (restore !== BaseBackendAdapter.prototype.restoreSession &&
+                    restore !== ZCodeAdapter.prototype.restoreSession) {
+                    await adapter.restoreSession(store, this._getSessionContextConfig());
+                } else if (restore === ZCodeAdapter.prototype.restoreSession) {
+                    await adapter.ensureSessionLoaded(store);
+                } else {
+                    await adapter.ensureSessionLoaded(store, this._getSessionContextConfig());
+                }
+                if (promptPrep && (promptPrep.cancelled || (promptPrep.turnId && this._abortedPendingTurnIds?.has(promptPrep.turnId)))) {
+                    if (promptPrep.turnId) this._abortedPendingTurnIds?.delete(promptPrep.turnId);
+                    if (!this._closed) {
+                        this._event({
+                            type: 'agent_settled',
+                            status: 'cancelled',
+                            aborted: true,
+                            turnId: promptPrep.turnId,
+                            sessionId: this._sessionId,
+                            clientGeneration: this._clientGeneration,
+                        });
+                    }
+                    return {disposition: 'cancelled', turnId: promptPrep.turnId};
+                }
+                if (store !== this._store) throw new Error('会话已切换，请重新操作');
+                if (this._closed) throw new Error('服务已关闭');
+            }
 
         if (type === 'get_state') {
             if (typeof this._adapter?.refreshDefaultModelIfCold === 'function') {
@@ -1111,13 +1224,32 @@ export class BackendClient {
             return {revoked: true};
         }
         if (type === 'abort') {
+            const targetTurnId = String(fields.turnId || '').trim();
+            if (targetTurnId) {
+                this._abortedPendingTurnIds ??= new Set();
+                if (this._abortedPendingTurnIds.size >= 64) {
+                    const oldest = this._abortedPendingTurnIds.values().next().value;
+                    this._abortedPendingTurnIds.delete(oldest);
+                }
+                this._abortedPendingTurnIds.add(targetTurnId);
+            }
+            const prep = this._pendingPromptPrep;
+            let cancelledPendingPrep = false;
+            if (prep && (!targetTurnId || !prep.turnId || prep.turnId === targetTurnId)) {
+                prep.cancelled = true;
+                cancelledPendingPrep = true;
+            }
             const job = this._memoryTurn;
-            if (job && (!fields.turnId || fields.turnId === job.turnId)) {
+            if (job && (!targetTurnId || targetTurnId === job.turnId)) {
                 job.cancelled = true;
                 job.stop?.();
                 job.toolCalls?.clear();
             }
-            return this._adapter.cancel(fields.turnId || '');
+            const res = await this._adapter.cancel(targetTurnId);
+            if (!res?.aborted && cancelledPendingPrep) {
+                return {aborted: true, turnId: targetTurnId || prep.turnId || ''};
+            }
+            return res;
         }
         if (type === 'permission_response') {
             return this._adapter.respondPermission(fields);
@@ -1141,15 +1273,39 @@ export class BackendClient {
             const replyMarker = '[随问回执 ' + GLib.uuid_string_random() + ']';
             turnMeta.replyMarker = replyMarker;
             let memoryContext = '';
-            const userText = String(fields.displayUserText || fields.message || '');
+            let job;
+            const promptText = String(fields.message || '');
+            const hasAttachments = Boolean(fields.hasAttachments || containsEmbeddedAttachmentContent(promptText));
+            // A display override from older callers can be the only attachment marker.
+            const learn = !hasAttachments && !fields.displayUserText;
+            const displayText = String(fields.displayUserText || '');
+            const userText = hasAttachments
+                ? (containsEmbeddedAttachmentContent(displayText) ? '' : displayText)
+                : (displayText || promptText);
             if (this._memory) {
                 turnMeta.memoryInstructions = MEMORY_INSTRUCTIONS;
                 turnMeta.turnId ||= GLib.uuid_string_random();
-                const job = {turnId: turnMeta.turnId, sessionId: this._sessionId, notes: new Map(),
-                    userText: redactSensitiveText(userText, {apiKey: this._runtime.apiKey, maxChars: 2500}),
-                    learn: !fields.displayUserText,
+                if (promptPrep && !promptPrep.turnId) promptPrep.turnId = turnMeta.turnId;
+                const fullText = userText.normalize('NFKC');
+                const hasExplicitMemoryIntent = memoryIntentOffset(fullText) >= 0;
+                const hasExplicitCommand = hasExplicitMemoryCommand(fullText);
+                const redacted = redactSensitiveText(userText, {apiKey: this._runtime.apiKey, maxChars: 0});
+                // Preserve a late explicit instruction in the bounded curator input.
+                const normalized = hasExplicitMemoryIntent ? redacted.normalize('NFKC') : '';
+                const intentOffset = memoryIntentOffset(normalized);
+                const learningText = intentOffset >= 2200 ? normalized.slice(intentOffset - 200) : redacted;
+                const attachmentHistory = this._store?.messages?.some(message => message.role === 'user' &&
+                    (message.displayText || containsEmbeddedAttachmentContent(message.content)));
+                job = {attachmentHistory, turnId: turnMeta.turnId, sessionId: this._sessionId, notes: new Map(),
+                    hasExplicitMemoryIntent,
+                    hasExplicitMemoryCommand: hasExplicitCommand,
+                    hasPolicySignal: shouldCurateMemory({userText: fullText,
+                        previousReferences: previousAssistant?.memoryReferences}),
+                    userText: learningText.length > 2500
+                        ? learningText.slice(0, 2499).replace(/[\uD800-\uDBFF]$/, '') + '…' : learningText,
+                    learn,
                     previousReferences: previousAssistant?.memoryReferences || [],
-                    toolCalls: fields.displayUserText ? null : new Map()};
+                    toolCalls: learn ? new Map() : null};
                 this._memoryTurn = job;
                 try {
                     memoryContext = await this._prepareMemory(job);
@@ -1159,13 +1315,30 @@ export class BackendClient {
                     memoryContext = '本轮未能读取已有笔记。';
                     if (!job.cancelled) this._memoryNotice('本轮记忆读取失败', job, 'failed');
                 }
-                if (job.cancelled || this._closed) {
+                if (job.cancelled || promptPrep?.cancelled || this._closed || this._memoryTurn !== job) {
                     if (this._memoryTurn === job) this._memoryTurn = null;
                     if (!this._closed) this._event({type: 'agent_settled', status: 'cancelled',
                         aborted: true, turnId: job.turnId, sessionId: this._sessionId,
                         clientGeneration: this._clientGeneration});
                     return {disposition: 'cancelled', turnId: job.turnId};
                 }
+            }
+            if (promptPrep && (promptPrep.cancelled || (promptPrep.turnId && this._abortedPendingTurnIds?.has(promptPrep.turnId)))) {
+                if (promptPrep.turnId) this._abortedPendingTurnIds?.delete(promptPrep.turnId);
+                if (!this._closed) {
+                    this._event({
+                        type: 'agent_settled',
+                        status: 'cancelled',
+                        aborted: true,
+                        turnId: promptPrep.turnId,
+                        sessionId: this._sessionId,
+                        clientGeneration: this._clientGeneration,
+                    });
+                }
+                return {disposition: 'cancelled', turnId: promptPrep.turnId};
+            }
+            if (this._pendingPromptPrep === promptPrep) {
+                this._pendingPromptPrep = null;
             }
             const lastProgress = previousAssistant?.taskProgress;
             const guidance = [
@@ -1175,22 +1348,33 @@ export class BackendClient {
                 lastProgress ? '上轮观察到的工具进展（仅在本次相关时参考） ' + JSON.stringify(lastProgress) : '',
             ].filter(Boolean).join('\n');
             memoryContext = [guidance, memoryContext].filter(Boolean).join('\n\n');
-            const response = await this._adapter.sendMessage({
-                promptText: fields.message || '',
-                memoryContext,
-                disableResume: Boolean(this._memory),
-                turnMeta,
-                workspace: this._workspace,
-                sessionId: this._sessionId,
-                specialDirs: this._specialDirs,
-                timeouts: this._timeouts,
-            });
-            if (response?.disposition === 'rejected_before_send' && this._memoryTurn?.turnId === turnMeta.turnId) {
-                this._memoryTurn = null;
+            let response;
+            try {
+                response = await this._adapter.sendMessage({
+                    promptText,
+                    memoryContext,
+                    disableResume: Boolean(this._memory),
+                    turnMeta,
+                    workspace: this._workspace,
+                    sessionId: this._sessionId,
+                    specialDirs: this._specialDirs,
+                    timeouts: this._timeouts,
+                });
+                return response;
+            } finally {
+                if (job && this._memoryTurn === job &&
+                    (!response || ['rejected_before_send', 'rejected_budget', 'cancelled', 'handled'].includes(response.disposition))) {
+                    job.toolCalls?.clear();
+                    this._memoryTurn = null;
+                }
             }
-            return response;
         }
         return {};
+        } finally {
+            if (promptPrep && this._pendingPromptPrep === promptPrep) {
+                this._pendingPromptPrep = null;
+            }
+        }
     }
 
     close() {
@@ -1205,6 +1389,7 @@ export class BackendClient {
         }
         this._memoryTurn = null;
         this._memoryUpdates.clear();
+        this._memory?.clearCache();
         try { this._startupCancellable?.cancel?.(); } catch (_) {}
         this._startupCancellable = null;
         const active = this._turns.activeTurn;
@@ -1213,6 +1398,7 @@ export class BackendClient {
             files => files.forEach(removeFileQuietly)
         );
         try { this._adapter?.dispose(); } catch (_) {}
+        this._store?.release?.();
         this._adapter = null;
     }
 }

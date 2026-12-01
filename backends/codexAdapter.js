@@ -4,7 +4,6 @@
 
 import Gio from 'gi://Gio';
 import {BaseBackendAdapter} from './baseAdapter.js';
-import {resolveDesktopAssistantPrompt} from '../core/dshModelCatalog.js';
 import {
     buildCodexArgs,
     normalizeEffectiveAgentMode,
@@ -25,7 +24,7 @@ export class CodexAdapter extends BaseBackendAdapter {
         getSessionContextConfig,
         emitEvent,
     } = {}) {
-        super('codex', {emitEvent});
+        super('codex', {emitEvent, removeTempFile: removeFileQuietly});
         this._turns = turns;
         this._store = store;
         this._getSessionContextConfig = getSessionContextConfig || (() => ({}));
@@ -81,8 +80,7 @@ export class CodexAdapter extends BaseBackendAdapter {
         const {remoteId, prompt: effectiveCliPrompt} = this.prepareCliContext(budgetCheck.promptText, {
             memoryContext, allowResume: !disableResume,
             workspace, specialDirs, mode: effectiveMode,
-            assistantInstructions: [resolveDesktopAssistantPrompt(this._config?.assistantInstructions),
-                turnMeta.memoryInstructions].filter(Boolean).join('\n'),
+            assistantInstructions: this.composeAssistantInstructions(this._config, turnMeta),
         });
 
         const useCodexStdin = Boolean(cliCaps?.supportsStdinPrompt !== false);
@@ -114,20 +112,7 @@ export class CodexAdapter extends BaseBackendAdapter {
             throw prepErr;
         }
 
-        const updatedCtxCfg = this._getSessionContextConfig();
-        this._store?.appendMessage(
-            {
-                id: turnMeta.userMessageId,
-                turnId: turn.id,
-                role: 'user',
-                content: budgetCheck.promptText,
-                ...(turnMeta.displayUserText ? {displayText: turnMeta.displayUserText} : {}),
-                ...(turnMeta.userCreatedAt ? {createdAt: turnMeta.userCreatedAt} : {}),
-                ...(turnMeta.userTs ? {ts: turnMeta.userTs} : {}),
-            },
-            'codex',
-            updatedCtxCfg
-        );
+        this.persistUserTurnRecord(turnMeta, turn, budgetCheck.promptText);
 
         return spawnManagedCliTurn({
             backend: 'codex',
@@ -153,16 +138,6 @@ export class CodexAdapter extends BaseBackendAdapter {
     }
 
     async cancel(turnId = '') {
-        const active = this._turns?.activeTurn;
-        if (!active || active.finalized) return {aborted: false};
-        if (turnId && active.id !== String(turnId)) return {aborted: false, stale: true};
-        const ctxCfg = this._getSessionContextConfig();
-        this._turns.cancelActiveTurn({
-            onPersistAssistant: m => this._store?.appendMessage(m, 'codex', ctxCfg),
-            onTerminateProcess: proc => terminateTurnProcess(active, proc),
-            onCleanupTempFiles: files => files.forEach(removeFileQuietly),
-        });
-        this._store?.clearRemoteSessionId('turn_cancelled');
-        return {aborted: true, turnId: active.id};
+        return this.cancelActiveCliTurn(turnId, terminateTurnProcess);
     }
 }

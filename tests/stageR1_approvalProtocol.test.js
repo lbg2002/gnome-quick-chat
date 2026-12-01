@@ -162,6 +162,9 @@ test('R1.1: End-to-end AskUserQuestion preserves custom answer, single-select, m
     assert.ok(summaryText.includes('node:test'));
     assert.ok(summaryText.includes('必须验证桥接权威 ACK'));
 
+    let finishedFlushes = 0;
+    h.turn.stdin.flush_finish = () => { finishedFlushes++; };
+
     // 3. Submit via ZCodeAdapter.respondPermission with decision='modify'
     const sendRes = await h.adapter.respondPermission({
         turnId: 'turn_ask_1',
@@ -174,6 +177,7 @@ test('R1.1: End-to-end AskUserQuestion preserves custom answer, single-select, m
         reason: '用户在随问中提交了问题回答',
     });
     assert.equal(sendRes.sent, true);
+    assert.equal(finishedFlushes, 1);
 
     // 4. Verify the broker resolution returned to ZCode CLI has the EXACT user answers (not {})!
     const resolution = await brokerPromise;

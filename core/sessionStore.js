@@ -177,12 +177,35 @@ function readJsonlBoundedAsync(filePath, {
                     let totalBytesRead = 0;
                     let lastByteWasNewline = true;
                     let truncatedTotalBytes = false;
+                    let droppedLines = false;
                     let settled = false;
+
+                    // A session line is already byte-bounded. Decode its complete bytes once,
+                    // including UTF-8 code points split across Gio chunks.
+                    const decodeLine = (parts, length) => {
+                        if (parts.length <= 1) return parts.length ? lineDecoder.decode(parts[0]) : '';
+                        const joined = new Uint8Array(length);
+                        let offset = 0;
+                        for (const part of parts) {
+                            joined.set(part, offset);
+                            offset += part.length;
+                        }
+                        return lineDecoder.decode(joined);
+                    };
+                    const flushLine = () => {
+                        let line = decodeLine(pendingParts, pendingBytes);
+                        if (line.endsWith('\r')) line = line.slice(0, -1);
+                        pendingParts = [];
+                        pendingBytes = 0;
+                        lineNumber++;
+                        if (line.trim()) pushRetainedLine(lineNumber, line);
+                    };
 
                     const pushRetainedLine = (lineNum, text) => {
                         lines.push({lineNumber: lineNum, text, raw: text});
                         if (lines.length > effectiveMaxRetained) {
                             lines.shift();
+                            droppedLines = true;
                         }
                     };
 
@@ -201,18 +224,23 @@ function readJsonlBoundedAsync(filePath, {
                             truncatedTotalBytes,
                             truncatedFile: truncatedTotalBytes,
                             totalBytesRead,
+                            droppedLines,
                         });
                     };
 
                     const readChunk = () => {
                         if (settled) return;
-                        stream.read_bytes_async(chunkSize, GLib.PRIORITY_DEFAULT, null, (s, bytesRes) => {
+                        stream.read_bytes_async(Math.min(chunkSize, effectiveMaxTotal - totalBytesRead + 1), GLib.PRIORITY_DEFAULT, null, (s, bytesRes) => {
                             let gbytes = null;
                             try {
                                 gbytes = s.read_bytes_finish(bytesRes);
                             } catch (err) {
                                 settled = true;
-                                try { stream.close_async(GLib.PRIORITY_DEFAULT, null, () => {}); } catch (_) {}
+                                try {
+                                    stream.close_async(GLib.PRIORITY_DEFAULT, null, (st, result) => {
+                                        try { st.close_finish(result); } catch (_) {}
+                                    });
+                                } catch (_) {}
                                 reject(err);
                                 return;
                             }
@@ -227,17 +255,8 @@ function readJsonlBoundedAsync(filePath, {
                                         reason: 'line_too_large',
                                         raw: `${oversizedPrefix}… [oversized line > ${effectiveMaxLine}B]`,
                                     });
-                                } else if (pendingBytes > 0 || pendingParts.length > 0) {
-                                    const tail = lineDecoder.decode();
-                                    if (tail) pendingParts.push(tail);
-                                    let fullLine = pendingParts.join('');
-                                    if (fullLine.endsWith('\r')) fullLine = fullLine.slice(0, -1);
-                                    pendingParts = [];
-                                    pendingBytes = 0;
-                                    if (fullLine.trim()) {
-                                        lineNumber++;
-                                        pushRetainedLine(lineNumber, fullLine);
-                                    }
+                                } else if (pendingBytes > 0) {
+                                    flushLine();
                                 }
                                 finishStream();
                                 return;
@@ -246,23 +265,10 @@ function readJsonlBoundedAsync(filePath, {
                             const chunk = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
                             lastByteWasNewline = chunk[chunk.byteLength - 1] === 0x0a;
                             let cursor = 0;
-                            const len = chunk.byteLength;
+                            const len = Math.min(chunk.byteLength, effectiveMaxTotal - totalBytesRead);
+                            const hasExcess = len < chunk.byteLength;
 
                             while (cursor < len) {
-                                if (totalBytesRead >= effectiveMaxTotal) {
-                                    truncatedTotalBytes = true;
-                                    lineNumber++;
-                                    corruptLines.push({
-                                        lineNumber,
-                                        reason: 'file_too_large',
-                                        raw: `[session file exceeded maxTotalBytes (${effectiveMaxTotal}B), trailing bytes skipped]`,
-                                    });
-                                    pendingParts = [];
-                                    pendingBytes = 0;
-                                    finishStream();
-                                    return;
-                                }
-
                                 let nlIdx = -1;
                                 for (let i = cursor; i < len; i++) {
                                     if (chunk[i] === 0x0a) {
@@ -295,13 +301,15 @@ function readJsonlBoundedAsync(filePath, {
                                 }
 
                                 if (pendingBytes + segLen > effectiveMaxLine) {
-                                    const allowed = Math.max(0, Math.min(256 - pendingBytes, segLen));
-                                    if (allowed > 0) {
-                                        pendingParts.push(lineDecoder.decode(chunk.subarray(cursor, cursor + allowed), {stream: false}));
-                                    } else {
-                                        lineDecoder.decode();
+                                    const head = new Uint8Array(Math.min(256, pendingBytes + segLen));
+                                    let offset = 0;
+                                    for (const part of [...pendingParts, chunk.subarray(cursor, segEnd)]) {
+                                        const bytes = part.subarray(0, head.length - offset);
+                                        head.set(bytes, offset);
+                                        offset += bytes.length;
+                                        if (offset === head.length) break;
                                     }
-                                    oversizedPrefix = pendingParts.join('').slice(0, 256);
+                                    oversizedPrefix = lineDecoder.decode(head);
                                     pendingParts = [];
                                     pendingBytes = 0;
                                     if (nlIdx !== -1) {
@@ -319,28 +327,23 @@ function readJsonlBoundedAsync(filePath, {
                                     break;
                                 }
 
-                                const slice = chunk.subarray(cursor, segEnd);
-                                if (nlIdx === -1) {
-                                    const decoded = lineDecoder.decode(slice, {stream: true});
-                                    if (decoded) pendingParts.push(decoded);
-                                    pendingBytes += segLen;
-                                    cursor = len;
-                                    break;
-                                }
-
-                                const decoded = lineDecoder.decode(slice, {stream: false});
-                                if (decoded) pendingParts.push(decoded);
-                                let fullLine = pendingParts.length === 1 ? pendingParts[0] : pendingParts.join('');
-                                if (fullLine.endsWith('\r')) fullLine = fullLine.slice(0, -1);
-                                pendingParts = [];
-                                pendingBytes = 0;
-                                lineNumber++;
-                                if (fullLine.trim()) {
-                                    pushRetainedLine(lineNumber, fullLine);
-                                }
+                                if (segLen) pendingParts.push(chunk.subarray(cursor, segEnd));
+                                pendingBytes += segLen;
+                                if (nlIdx === -1) break;
+                                flushLine();
                                 cursor = nlIdx + 1;
                             }
 
+                            if (hasExcess) {
+                                truncatedTotalBytes = true;
+                                corruptLines.push({
+                                    lineNumber: lineNumber + 1,
+                                    reason: 'file_too_large',
+                                    raw: `[session file exceeded maxTotalBytes (${effectiveMaxTotal}B), trailing bytes skipped]`,
+                                });
+                                finishStream();
+                                return;
+                            }
                             readChunk();
                         });
                     };
@@ -514,6 +517,24 @@ export function createGioSessionIo() {
         listDir(dirPath) {
             return listDirectoryAsync(dirPath);
         },
+        statBytes(filePath) {
+            return new Promise(resolve => {
+                Gio.File.new_for_path(filePath).query_info_async(
+                    'standard::type,standard::size',
+                    Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
+                    GLib.PRIORITY_DEFAULT,
+                    null,
+                    (file, result) => {
+                        try {
+                            const info = file.query_info_finish(result);
+                            resolve(info.get_file_type() === Gio.FileType.REGULAR ? info.get_size() : 0);
+                        } catch (_) {
+                            resolve(0);
+                        }
+                    }
+                );
+            });
+        },
         statMtimeMs(filePath) {
             return new Promise(resolve => {
                 if (!filePath) {
@@ -566,8 +587,10 @@ export function createGioSessionIo() {
     };
 }
 
-export async function listStoredSessionsAsync(sessionsRootDir = '') {
-    return inspectSessionsWithIo(sessionsRootDir || getSessionsDir(), createGioSessionIo());
+export async function listStoredSessionsAsync(options = {}) {
+    const {sessionsRootDir = '', metadataOnly = false} = typeof options === 'string'
+        ? {sessionsRootDir: options} : options;
+    return inspectSessionsWithIo(sessionsRootDir || getSessionsDir(), createGioSessionIo(), {metadataOnly});
 }
 
 export async function deleteStoredSessionAsync(sessionId, {sessionsRootDir = '', protectedIds = []} = {}) {
@@ -662,8 +685,8 @@ export class SessionStore extends SessionStoreEngine {
             io: options.io || createGioSessionIo(),
             maxHotMessages: options.maxHotMessages ?? DEFAULT_HOT_MESSAGE_LIMIT,
             maxLineBytes: options.maxLineBytes ?? MAX_SESSION_LINE_BYTES,
-            maxHotFileBytes: options.maxHotFileBytes ?? MAX_SESSION_HOT_FILE_BYTES,
-            maxArchiveFileBytes: options.maxArchiveFileBytes ?? MAX_SESSION_ARCHIVE_FILE_BYTES,
+            maxHotFileBytes: options.maxHotFileBytes ?? options.maxHotBytes ?? MAX_SESSION_HOT_FILE_BYTES,
+            maxArchiveFileBytes: options.maxArchiveFileBytes ?? options.maxArchiveBytes ?? MAX_SESSION_ARCHIVE_FILE_BYTES,
             maxArchiveMessages: options.maxArchiveMessages ?? MAX_SESSION_ARCHIVE_MESSAGES,
             maxRewoundFileBytes: options.maxRewoundFileBytes ?? MAX_SESSION_REWOUND_FILE_BYTES,
             maxRewoundMessages: options.maxRewoundMessages ?? MAX_SESSION_REWOUND_MESSAGES,

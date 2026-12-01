@@ -55,6 +55,8 @@ export class ExpiringResourceCache {
         this._entries = new Map();
         this._inflight = new Map();
         this._epoch = 0;
+        this._loadSeq = 0;
+        this._loadTokens = new Map();
     }
 
     /**
@@ -94,13 +96,16 @@ export class ExpiringResourceCache {
         }
 
         const startEpoch = this._epoch;
+        const loadToken = ++this._loadSeq;
+        this._loadTokens.set(key, loadToken);
         const promise = (async () => {
             const loaded = await loaderFn();
-            if (this._epoch === startEpoch) {
+            if (this._epoch === startEpoch && this._loadTokens.get(key) === loadToken) {
                 this.set(key, loaded, ttlMs);
             }
             return loaded;
         })().finally(() => {
+            if (this._loadTokens.get(key) === loadToken) this._loadTokens.delete(key);
             if (this._inflight.get(key) === promise) {
                 this._inflight.delete(key);
             }
@@ -111,23 +116,27 @@ export class ExpiringResourceCache {
     }
 
     invalidate(key = '') {
-        this._epoch++;
         if (!key) {
+            this._epoch++;
             this._entries.clear();
             this._inflight.clear();
+            this._loadTokens.clear();
             return;
         }
         this._entries.delete(key);
         this._inflight.delete(key);
+        this._loadTokens.delete(key);
     }
 
     invalidatePrefix(prefix) {
-        this._epoch++;
         for (const k of Array.from(this._entries.keys())) {
             if (k.startsWith(prefix)) this._entries.delete(k);
         }
         for (const k of Array.from(this._inflight.keys())) {
             if (k.startsWith(prefix)) this._inflight.delete(k);
+        }
+        for (const k of Array.from(this._loadTokens.keys())) {
+            if (k.startsWith(prefix)) this._loadTokens.delete(k);
         }
     }
 }

@@ -722,10 +722,14 @@ export function prepareZCodeConfigOverride(config, io) {
  * Asynchronous version of `prepareZCodeConfigOverride` (Stage D4) so ZCode turns never
  * block the GNOME Shell main thread with synchronous JSON file reads or writes.
  */
-export async function prepareZCodeConfigOverrideAsync(config, asyncIo) {
+export async function prepareZCodeConfigOverrideAsync(config, asyncIo, cancellable = null) {
     if (!asyncIo || typeof asyncIo !== 'object') {
         throw new Error('缺少异步 ZCode 配置文件 I/O 适配器');
     }
+    const checkCancelled = () => {
+        if (cancellable?.is_cancelled?.()) throw new Error('ZCode 配置准备已取消');
+    };
+    checkCancelled();
     const home = String(asyncIo.homeDir || '').trim();
     const personalPath = `${home.replace(/\/+$/, '')}/.zcode/v2/provider_config.json`;
 
@@ -735,7 +739,8 @@ export async function prepareZCodeConfigOverrideAsync(config, asyncIo) {
     const mappedEffort = mapReasoningEffort(reasoningEffort);
     const hasExplicitSelection = Boolean(desiredProvider || desiredModel || mappedEffort);
 
-    const exists = await asyncIo.fileExistsAsync(personalPath);
+    const exists = await asyncIo.fileExistsAsync(personalPath, cancellable);
+    checkCancelled();
     if (!exists) {
         if (hasExplicitSelection) {
             throw new Error(
@@ -745,7 +750,8 @@ export async function prepareZCodeConfigOverrideAsync(config, asyncIo) {
         return {env: {}, tempFilePath: '', resolvedProvider: '', resolvedModel: ''};
     }
 
-    const personalObj = await asyncIo.readJsonAsync(personalPath, {maxBytes: MAX_ZCODE_CONFIG_BYTES});
+    const personalObj = await asyncIo.readJsonAsync(personalPath, {maxBytes: MAX_ZCODE_CONFIG_BYTES, cancellable});
+    checkCancelled();
     if (!personalObj || typeof personalObj !== 'object') {
         if (hasExplicitSelection) {
             throw new Error(
@@ -765,8 +771,11 @@ export async function prepareZCodeConfigOverrideAsync(config, asyncIo) {
         };
     }
 
-    const builtin = await asyncIo.fileExistsAsync(ZCODE_BUILTIN_CONFIG)
-        ? await asyncIo.readJsonAsync(ZCODE_BUILTIN_CONFIG, {maxBytes: MAX_ZCODE_CONFIG_BYTES}) : null;
+    const builtinExists = await asyncIo.fileExistsAsync(ZCODE_BUILTIN_CONFIG, cancellable);
+    checkCancelled();
+    const builtin = builtinExists
+        ? await asyncIo.readJsonAsync(ZCODE_BUILTIN_CONFIG, {maxBytes: MAX_ZCODE_CONFIG_BYTES, cancellable}) : null;
+    checkCancelled();
     const {override} = validateAndBuildZCodeOverrideObject(personalObj, config, builtin);
 
     let tempFilePath = '';
@@ -777,9 +786,11 @@ export async function prepareZCodeConfigOverrideAsync(config, asyncIo) {
         if (bytes.byteLength > MAX_ZCODE_CONFIG_BYTES) {
             throw new Error(`ZCode 临时配置文件超出大小上限（>${MAX_ZCODE_CONFIG_BYTES} 字节）`);
         }
-        await asyncIo.writePrivateFileAsync(tempFilePath, bytes);
+        await asyncIo.writePrivateFileAsync(tempFilePath, bytes, cancellable);
 
-        const verified = await asyncIo.readJsonAsync(tempFilePath, {maxBytes: MAX_ZCODE_CONFIG_BYTES});
+        checkCancelled();
+        const verified = await asyncIo.readJsonAsync(tempFilePath, {maxBytes: MAX_ZCODE_CONFIG_BYTES, cancellable});
+        checkCancelled();
         const verifiedSel = verified?.config?.defaultModelSelection;
         if (
             !verified ||

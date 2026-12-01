@@ -10,7 +10,28 @@
  * - Redaction of API keys / Bearer tokens before surfacing errors to UI or logs
  */
 
-const UTF8_ENCODER = new TextEncoder();
+export function utf8ByteLength(str) {
+    let bytes = 0;
+    for (let i = 0; i < str.length; i++) {
+        const code = str.charCodeAt(i);
+        if (code < 0x80) {
+            bytes++;
+        } else if (code < 0x800) {
+            bytes += 2;
+        } else if (code >= 0xd800 && code <= 0xdbff &&
+            isLowSurrogate(str.charCodeAt(i + 1))) {
+            bytes += 4;
+            i++;
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+
+function isLowSurrogate(code) {
+    return code >= 0xdc00 && code <= 0xdfff;
+}
 
 export const DEFAULT_SSE_LIMITS = Object.freeze({
     maxEventBytes: 512 * 1024,       // 512 KiB per SSE event frame
@@ -172,7 +193,7 @@ export function parseModelsResponse(status, rawBytesOrText, {
     const isBytes = rawBytesOrText instanceof Uint8Array;
     const byteLength = isBytes
         ? rawBytesOrText.byteLength
-        : UTF8_ENCODER.encode(String(rawBytesOrText ?? '')).byteLength;
+        : utf8ByteLength(String(rawBytesOrText ?? ''));
 
     if (status < 200 || status >= 300) {
         const preview = isBytes
@@ -361,7 +382,8 @@ export class OpenAISseParser {
         this._apiKey = String(apiKey || '');
         this._utf8 = new Utf8ChunkDecoder();
 
-        this._lineBuffer = '';
+        this._lineBuffer = [];
+        this._lineBytes = 0;
         this._pendingCR = false;
 
         this._currentEventType = '';
@@ -390,38 +412,48 @@ export class OpenAISseParser {
     }
 
     pushText(chunkStr) {
-        if (this.fatalError || !chunkStr) return [];
+        if (this.fatalError || this.sawDone || !chunkStr) return [];
         let str = String(chunkStr);
-        if (this._pendingCR) {
-            this._pendingCR = false;
-            if (str.startsWith('\n')) {
-                str = str.slice(1);
-            }
+        if (this._pendingCR && str.startsWith('\n')) {
+            str = str.slice(1);
         }
-        if (str.endsWith('\r')) {
-            this._pendingCR = true;
-            str = `${str.slice(0, -1)}\n`;
-        }
-        str = str.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        this._pendingCR = str.endsWith('\r');
+        str = str.replace(/\r\n?/g, '\n');
 
-        this._lineBuffer += str;
-
-        // Guard against unbounded single line without newline
-        const bufBytes = UTF8_ENCODER.encode(this._lineBuffer).byteLength;
         const maxSingleBuf = Math.max(this._limits.maxEventBytes, this._limits.maxNonSseBytes);
-        if (bufBytes > maxSingleBuf) {
-            this.fatalError = `响应流单段体积超过安全上限（>${Math.ceil(maxSingleBuf / 1024)} KB）`;
-            this._lineBuffer = '';
-            return [{type: 'error', error: this.fatalError}];
-        }
-
         const out = [];
-        let nlIdx;
-        while ((nlIdx = this._lineBuffer.indexOf('\n')) !== -1) {
-            const line = this._lineBuffer.slice(0, nlIdx);
-            this._lineBuffer = this._lineBuffer.slice(nlIdx + 1);
+        let startIdx = 0;
+        while (startIdx < str.length) {
+            const nlIdx = str.indexOf('\n', startIdx);
+            const part = nlIdx === -1 ? str.slice(startIdx) : str.slice(startIdx, nlIdx);
+            let bytes = this._lineBytes + utf8ByteLength(part);
+            if (this._lineBuffer.length && isLowSurrogate(part.charCodeAt(0))) {
+                const previous = this._lineBuffer[this._lineBuffer.length - 1];
+                const lastCode = previous.charCodeAt(previous.length - 1);
+                if (lastCode >= 0xd800 && lastCode <= 0xdbff) bytes -= 2;
+            }
+            if (bytes > maxSingleBuf) {
+                this._lineBuffer.length = 0;
+                this._lineBytes = 0;
+                this.fatalError = `响应流单段体积超过安全上限（>${Math.ceil(maxSingleBuf / 1024)} KB）`;
+                out.push({type: 'error', error: this.fatalError});
+                break;
+            }
+
+            if (nlIdx === -1) {
+                this._lineBuffer.push(part);
+                this._lineBytes = bytes;
+                break;
+            }
+
+            // Join fragments only when the line is complete.
+            if (this._lineBuffer.length && part) this._lineBuffer.push(part);
+            const line = this._lineBuffer.length ? this._lineBuffer.join('') : part;
+            this._lineBuffer.length = 0;
+            this._lineBytes = 0;
             this._processLine(line, out);
             if (this.fatalError || this.sawDone) break;
+            startIdx = nlIdx + 1;
         }
         return out;
     }
@@ -456,7 +488,7 @@ export class OpenAISseParser {
             this._sawSseFraming = true;
             let value = line.slice(5);
             if (value.startsWith(' ')) value = value.slice(1);
-            const addedBytes = UTF8_ENCODER.encode(value).byteLength + 1;
+            const addedBytes = utf8ByteLength(value) + 1;
             if (this._currentEventBytes + addedBytes > this._limits.maxEventBytes) {
                 this.fatalError = `单条 SSE 事件超过大小上限（>${Math.ceil(this._limits.maxEventBytes / 1024)} KB）`;
                 out.push({type: 'error', error: this.fatalError});
@@ -469,7 +501,7 @@ export class OpenAISseParser {
 
         // Non-SSE line (e.g. a proxy returning `application/json` despite `stream: true`)
         if (!this._sawSseFraming) {
-            const addedBytes = UTF8_ENCODER.encode(line).byteLength + 1;
+            const addedBytes = utf8ByteLength(line) + 1;
             if (this._nonSseBytes + addedBytes > this._limits.maxNonSseBytes) {
                 this.fatalError = `非流式响应超过大小上限（>${Math.ceil(this._limits.maxNonSseBytes / 1024)} KB）`;
                 out.push({type: 'error', error: this.fatalError});
@@ -567,8 +599,9 @@ export class OpenAISseParser {
             }
             if (!this.fatalError && !this.sawDone) {
                 if (this._lineBuffer.length > 0) {
-                    const lastLine = this._lineBuffer;
-                    this._lineBuffer = '';
+                    const lastLine = this._lineBuffer.join('');
+                    this._lineBuffer.length = 0;
+                    this._lineBytes = 0;
                     this._processLine(lastLine, trailingEvents);
                 }
                 if (!this.fatalError && !this.sawDone && (this._currentDataLines.length > 0 || this._currentEventType)) {

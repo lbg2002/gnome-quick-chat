@@ -28,11 +28,20 @@ export function inlineMarkdownToPango(text) {
     if (typeof text !== 'string' || !text) return '';
     const codeSpans = [];
     // Extract inline code spans into placeholders first so outer **bold** / *italic* can wrap them cleanly.
-    const withPlaceholders = text.replace(/`([^`\n]+)`/g, (_, inner) => {
-        const idx = codeSpans.length;
-        codeSpans.push(`<tt>${escapePango(inner)}</tt>`);
-        return `\u0000CODE_${idx}\u0000`;
-    });
+    let withPlaceholders = text;
+    if (text.includes('`')) {
+        const runs = backtickRuns(text);
+        let start = 0;
+        let parts = '';
+        for (const [open, {length, close}] of runs) {
+            if (open < start || close === undefined) continue;
+            const idx = codeSpans.length;
+            codeSpans.push(`<tt>${escapePango(text.slice(open + length, close))}</tt>`);
+            parts += text.slice(start, open) + `\u0000CODE_${idx}\u0000`;
+            start = close + length;
+        }
+        withPlaceholders = parts + text.slice(start);
+    }
 
     let escaped = escapePango(withPlaceholders);
     // Markdown links [label](url) -> underlined label (url)
@@ -78,41 +87,91 @@ export function formatLineToPango(line) {
 const OPEN_FENCE_RE = /^\s*```([\w.+-]*)\s*$/;
 const CLOSE_FENCE_RE = /^\s*```\s*$/;
 
-function buildTextBlockFromLines(rawLines, pangoLines, {deferFormatting = false} = {}) {
-    if (!rawLines.length) return null;
+export const MAX_TABLE_COLUMNS = 12;
+export const MAX_TABLE_ROWS = 120;
+
+const TABLE_BLOCK_START = /^(?:#{1,6}(?:\s|$)|>|[-*+]\s|\d+[.)]\s|(?:[-*_]\s*){3,}$)/;
+
+function backtickRuns(line) {
+    const runs = new Map();
+    const nextByLength = new Map();
+    const matches = [...line.matchAll(/`+/g)];
+    for (let i = matches.length - 1; i >= 0; i--) {
+        const {0: run, index} = matches[i];
+        const length = run.length;
+        runs.set(index, {length, close: nextByLength.get(length)});
+        nextByLength.set(length, index);
+    }
+    return new Map([...runs].reverse());
+}
+
+function scanTableCells(line) {
+    // An unmatched run never hides pipes.
+    const runs = line.includes('`') ? backtickRuns(line) : null;
+    const cells = [];
     let start = 0;
-    let end = rawLines.length - 1;
-    // Strip leading & trailing empty lines identically to `raw.replace(/^\n+|\n+$/g, '')`
-    while (start <= end && rawLines[start] === '') start++;
-    while (end >= start && rawLines[end] === '') end--;
-    if (start > end) return null;
-
-    const slicedRaw = rawLines.slice(start, end + 1);
-    const raw = slicedRaw.join('\n');
-    if (!raw) return null;
-
-    if (deferFormatting) {
-        return {
-            type: 'text',
-            raw,
-            pango: escapePango(raw),
-            deferredFormatting: true,
-        };
-    }
-
-    const pangoParts = [];
-    for (let i = start; i <= end; i++) {
-        let formatted = pangoLines[i];
-        if (formatted === null || formatted === undefined) {
-            formatted = formatLineToPango(rawLines[i]);
-            pangoLines[i] = formatted;
+    let lastPipe = -1;
+    let firstPipe = -1;
+    let codeEnd = -1;
+    for (let i = 0; i < line.length; i++) {
+        if (i === codeEnd) {
+            while (line[i + 1] === '`') i++;
+            codeEnd = -1;
+        } else if (line[i] === '`' && codeEnd < 0) {
+            codeEnd = runs.get(i)?.close ?? -1;
+            while (line[i + 1] === '`') i++;
+        } else if (line[i] === '\\' && codeEnd < 0 && /[\\|`]/.test(line[i + 1] ?? '')) {
+            i++;
+        } else if (line[i] === '|' && codeEnd < 0) {
+            if (firstPipe < 0) firstPipe = i;
+            lastPipe = i;
+            cells.push(line.slice(start, i).trim());
+            start = i + 1;
         }
-        pangoParts.push(formatted);
     }
+    if (firstPipe < 0) return {cells: [line.trim()], hasPipe: false};
+    if (!line.slice(0, firstPipe).trim()) cells.shift();
+    const rest = line.slice(lastPipe + 1).trim();
+    if (rest) cells.push(rest);
+    return {cells, hasPipe: true};
+}
+
+function tableRowCells(line) {
+    const trimmed = line.trimStart();
+    if (!trimmed.includes('|') || OPEN_FENCE_RE.test(line) || TABLE_BLOCK_START.test(trimmed)) return null;
+    const {cells, hasPipe} = scanTableCells(line);
+    return hasPipe && cells.length ? cells : null;
+}
+
+function tableAlignments(line, count) {
+    if (!/^[\s|:\-]+$/.test(line)) return null;
+    const {cells} = scanTableCells(line);
+    if (cells.length !== count || !cells.every(cell => /^:?-+:?$/.test(cell))) return null;
+    return cells.map(cell => cell.endsWith(':') ? (cell.startsWith(':') ? 'center' : 'right') : 'left');
+}
+
+function formatTableCell(source) {
+    const raw = source.replace(/(\\+)(\|)?/g, (_, escapes, pipe) =>
+        pipe ? escapes.slice(0, escapes.length - (escapes.length % 2)) + pipe : escapes);
+    return {raw, pango: inlineMarkdownToPango(raw)};
+}
+
+function formatTableRow(cells, count) {
+    return Array.from({length: count}, (_, col) => formatTableCell(cells[col] ?? ''));
+}
+
+function openTable(header, delimiter, separator, alignments) {
     return {
-        type: 'text',
-        raw,
-        pango: pangoParts.join('\n'),
+        block: {
+            type: 'table',
+            headers: header.cells.map(formatTableCell),
+            alignments,
+            rows: [],
+            truncatedRows: 0,
+            raw: header.line + header.separator + delimiter,
+            closed: false,
+        },
+        separator,
     };
 }
 
@@ -132,10 +191,12 @@ export class StreamingMarkdownParser {
 
     reset() {
         this._rawInput = '';
-        this._normalizedPrefix = '';
         this._checkpointOffset = 0;
 
         this._confirmedBlocks = [];
+        this._pendingTableHeader = null;
+        this._activeTable = null;
+        this._finalized = false;
         this._inCode = false;
         this._codeLang = '';
         this._codeLines = [];
@@ -168,7 +229,7 @@ export class StreamingMarkdownParser {
         return this._confirmedBlocks.length;
     }
 
-    _materializeOpenTextBlock({deferFormatting = false} = {}) {
+    _materializeOpenTextBlock(deferFormatting = false) {
         if (this._firstNonEmptyIdx === -1 || this._lastNonEmptyIdx < this._firstNonEmptyIdx) {
             return null;
         }
@@ -210,11 +271,55 @@ export class StreamingMarkdownParser {
         this._hasLazyNullPango = false;
     }
 
+    _closeTable() {
+        this._confirmedBlocks.push({...this._activeTable.block, closed: true});
+        this._activeTable = null;
+    }
+
+    _consumeTableLine(line, separator, allowLazyTextPango) {
+        if (this._activeTable) {
+            const cells = tableRowCells(line);
+            if (cells) {
+                const table = this._activeTable;
+                if (table.block.rows.length < MAX_TABLE_ROWS) {
+                    table.block.rows.push(formatTableRow(cells, table.block.headers.length));
+                } else {
+                    table.block.truncatedRows = (table.block.truncatedRows || 0) + 1;
+                }
+                table.block.raw += table.separator + line;
+                table.separator = separator;
+                return;
+            }
+            this._closeTable();
+        }
+        if (!this._inCode) {
+            const header = this._pendingTableHeader;
+            if (header) {
+                this._pendingTableHeader = null;
+                const alignments = tableAlignments(line, header.cells.length);
+                if (alignments) {
+                    const text = this._materializeOpenTextBlock();
+                    if (text) this._confirmedBlocks.push(text);
+                    this._resetOpenTextState();
+                    this._activeTable = openTable(header, line, separator, alignments);
+                    return;
+                }
+                this._consumeCompletedLine(header.line, allowLazyTextPango);
+            }
+            const cells = tableRowCells(line);
+            if (cells && cells.length <= MAX_TABLE_COLUMNS) {
+                this._pendingTableHeader = {line, cells, separator};
+                return;
+            }
+        }
+        this._consumeCompletedLine(line, allowLazyTextPango);
+    }
+
     _consumeCompletedLine(line, allowLazyTextPango) {
         if (!this._inCode) {
             const fenceMatch = OPEN_FENCE_RE.exec(line);
             if (fenceMatch) {
-                const flushed = this._materializeOpenTextBlock({deferFormatting: false});
+                const flushed = this._materializeOpenTextBlock();
                 if (flushed) {
                     this._confirmedBlocks.push(flushed);
                 }
@@ -311,7 +416,7 @@ export class StreamingMarkdownParser {
 
         let replaced = false;
         // Detect non-prefix replacement (`text_replace`) OR `\r` at boundary where `\n` arrived next
-        if (this._rawInput && !raw.startsWith(this._rawInput)) {
+        if (this._rawInput && (!raw.startsWith(this._rawInput) || (this._finalized && raw !== this._rawInput))) {
             this.reset();
             this.stats.fullResets++;
             replaced = true;
@@ -319,35 +424,34 @@ export class StreamingMarkdownParser {
             this.stats.incrementalUpdates++;
         }
 
-        // Normalize only the newly appended suffix from `_checkpointOffset`!
-        if (this._rawInput === '') {
-            this._normalizedPrefix = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-        } else if (raw.length > this._rawInput.length) {
-            let delta = raw.slice(this._rawInput.length);
-            if (this._rawInput.endsWith('\r') && delta.startsWith('\n')) {
-                // Previous trailing `\r` was already normalized to `\n` in `_normalizedPrefix`; drop the paired `\n`!
-                delta = delta.slice(1);
-            }
-            if (delta) {
-                this._normalizedPrefix += delta.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-            }
-        }
         this._rawInput = raw;
 
-        const allowLazyTextPango = !finalize;
-
-        // Consume all newly completed `\n`-terminated lines starting from `_checkpointOffset`
-        let nlIdx = this._normalizedPrefix.indexOf('\n', this._checkpointOffset);
-        while (nlIdx !== -1) {
-            const line = this._normalizedPrefix.slice(this._checkpointOffset, nlIdx);
-            this._checkpointOffset = nlIdx + 1;
-            this._consumeCompletedLine(line, allowLazyTextPango);
-            nlIdx = this._normalizedPrefix.indexOf('\n', this._checkpointOffset);
+        // Keep original separators for table copy, including split CRLF.
+        const newline = /\r\n?|\n/g;
+        newline.lastIndex = this._checkpointOffset;
+        for (let match; (match = newline.exec(raw)); ) {
+            if (!finalize && match[0] === '\r' && newline.lastIndex === raw.length) break;
+            const line = raw.slice(this._checkpointOffset, match.index);
+            this._checkpointOffset = newline.lastIndex;
+            this._consumeTableLine(line, match[0], !finalize);
         }
 
-        // Handle the single unterminated trailing line (`_checkpointOffset .. end`) WITHOUT mutating committed state!
-        const hasTailSlice = this._checkpointOffset <= this._normalizedPrefix.length;
-        const tailLine = hasTailSlice ? this._normalizedPrefix.slice(this._checkpointOffset) : '';
+        let tailLine = raw.slice(this._checkpointOffset);
+        if (!finalize && tailLine.endsWith('\r')) tailLine = tailLine.slice(0, -1);
+        if (finalize && !this._finalized) {
+            // Keep the existing fenced-code EOF semantics.
+            if (tailLine && !this._inCode && !OPEN_FENCE_RE.test(tailLine)) {
+                this._consumeTableLine(tailLine, '', false);
+                this._checkpointOffset = raw.length;
+                tailLine = '';
+            }
+            if (this._pendingTableHeader) {
+                this._consumeCompletedLine(this._pendingTableHeader.line, false);
+                this._pendingTableHeader = null;
+            }
+            if (this._activeTable) this._closeTable();
+            this._finalized = true;
+        }
         const tailBlocks = this._computeTailBlocks(tailLine, finalize);
 
         const blocks = this._confirmedBlocks.concat(tailBlocks);
@@ -361,14 +465,47 @@ export class StreamingMarkdownParser {
     }
 
     _computeTailBlocks(tailLine, finalize) {
-        const deferFormatting = !finalize && (this._textCharCount + tailLine.length > this._deferThreshold);
+        const projected = [];
+        if (this._activeTable) {
+            const {block, separator} = this._activeTable;
+            const cells = tableRowCells(tailLine);
+            const rows = block.rows.slice();
+            if (cells && rows.length < MAX_TABLE_ROWS) {
+                rows.push(formatTableRow(cells, block.headers.length));
+            }
+            projected.push({
+                ...block,
+                rows,
+                raw: cells ? block.raw + separator + tailLine : block.raw,
+                closed: Boolean(tailLine && !cells),
+            });
+            if (!tailLine || cells) return projected;
+        }
+        const header = this._pendingTableHeader;
+        if (header) {
+            const alignments = tableAlignments(tailLine, header.cells.length);
+            if (alignments) {
+                const text = this._materializeOpenTextBlock();
+                if (text) projected.push(text);
+                projected.push(openTable(header, tailLine, '', alignments).block);
+                return projected;
+            }
+        }
+        // A partial delimiter can become valid on the next append. Commit the
+        // header as text only when this candidate line reaches a boundary.
+        return projected.concat(this._computeOrdinaryTail(tailLine, finalize, header?.line));
+    }
+
+    _computeOrdinaryTail(tailLine, finalize, pendingLine) {
+        const deferFormatting = !finalize && (this._textCharCount + tailLine.length + (pendingLine?.length ?? 0) > this._deferThreshold);
 
         if (!this._inCode) {
             const fenceMatch = OPEN_FENCE_RE.exec(tailLine);
             if (fenceMatch) {
                 const out = [];
-                const flushed = this._materializeOpenTextBlock({deferFormatting: false});
-                if (flushed) out.push(flushed);
+                const flushed = this._materializeOpenTextBlock();
+                if (pendingLine) out.push(...this._computeOrdinaryTail(pendingLine, finalize));
+                else if (flushed) out.push(flushed);
                 out.push({
                     type: 'code',
                     lang: (fenceMatch[1] || '').trim().toLowerCase() || 'code',
@@ -378,18 +515,20 @@ export class StreamingMarkdownParser {
                 return out;
             }
 
-            if (tailLine === '') {
-                const textBlock = this._materializeOpenTextBlock({deferFormatting});
+            const extraLines = [pendingLine, tailLine].filter(Boolean);
+            if (!extraLines.length) {
+                const textBlock = this._materializeOpenTextBlock(deferFormatting);
                 return textBlock ? [textBlock] : [];
             }
 
             const sep = this._firstNonEmptyIdx === -1 ? '' : '\n'.repeat(this._pendingEmptyCount + 1);
+            const extraRaw = extraLines.join('\n');
             const raw = this._firstNonEmptyIdx === -1
-                ? tailLine
-                : `${this._committedRawJoined}${sep}${tailLine}`;
+                ? extraRaw
+                : `${this._committedRawJoined}${sep}${extraRaw}`;
 
             if (deferFormatting) {
-                const tailEscaped = escapePango(tailLine);
+                const tailEscaped = escapePango(extraRaw);
                 const pango = this._firstNonEmptyIdx === -1
                     ? tailEscaped
                     : `${this._committedEscapedJoined}${sep}${tailEscaped}`;
@@ -402,8 +541,8 @@ export class StreamingMarkdownParser {
             }
 
             this._ensureCommittedPangoJoined();
-            const tailPango = formatLineToPango(tailLine);
-            this.stats.linesFormatted++;
+            const tailPango = extraLines.map(formatLineToPango).join('\n');
+            this.stats.linesFormatted += extraLines.length;
             const pango = this._firstNonEmptyIdx === -1
                 ? tailPango
                 : `${this._committedPangoJoined}${sep}${tailPango}`;

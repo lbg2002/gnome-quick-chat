@@ -1,5 +1,6 @@
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import St from 'gi://St';
 import {
     invalidateBackendDetectionCaches,
@@ -48,6 +49,9 @@ export class ModelPickerController {
         this._bgGen = 0;
         this._activeCancellable = null;
         this._renderResultsFn = null;
+        this._searchDebounceId = 0;
+        this._containerDestroyId = 0;
+        this._cancelPickerWidth = null;
     }
 
     _hasKey(key) {
@@ -63,14 +67,27 @@ export class ModelPickerController {
     }
 
     attachActors(containerBox, chevronLabel, {onToggle = null} = {}) {
+        if (this.container) this.dispose();
         this.container = containerBox;
+        this._containerDestroyId = containerBox.connect('destroy', () => {
+            this._containerDestroyId = 0;
+            this.dispose({notify: false});
+        });
         this.chevronLabel = chevronLabel;
         this._onToggle = onToggle;
     }
 
+    _cancelSearchDebounce() {
+        if (!this._searchDebounceId) return;
+        GLib.source_remove(this._searchDebounceId);
+        this._searchDebounceId = 0;
+    }
+
     resetSessionState() {
+        this._cancelSearchDebounce();
         this.query = '';
         this.page = 0;
+        if (this.isOpen) this.populate();
     }
 
     dismissMigrationNotice() {
@@ -91,6 +108,8 @@ export class ModelPickerController {
             }
         }
         if (!nextOpen) {
+            this._cancelSearchDebounce();
+            this._cancelPickerWidth?.();
             this.container.visible = false;
             this._onToggle?.(false);
             return;
@@ -160,7 +179,7 @@ export class ModelPickerController {
         const effectiveBackend = this._getEffectiveBackend();
         const profile = this._registry.getBackendProfile(effectiveBackend);
         const catalog = effectiveBackend === 'zcode' && this._refreshing
-            ? {providers: []} : peekCachedBackendCatalog(effectiveBackend);
+            ? {providers: []} : peekCachedBackendCatalog(effectiveBackend, {dshPath: this._getStr('dsh-path', '')});
         const runtimeInfo = this._getActiveRuntimeInfo?.() || {};
         const availableBackends = this._getAvailableBackends?.() || null;
 
@@ -202,8 +221,11 @@ export class ModelPickerController {
     }
 
     populate() {
-        if (!this.container) return;
-        this.container.destroy_all_children();
+        this._cancelSearchDebounce();
+        const container = this.container;
+        if (!container) return;
+        this._renderResultsFn = null;
+        container.destroy_all_children();
 
         const pickerState = this._buildCurrentPickerState();
         const effectiveBackend = pickerState.effectiveBackend;
@@ -309,16 +331,29 @@ export class ModelPickerController {
             if (this.query) searchEntry.set_text(this.query);
             const sct = searchEntry.clutter_text;
             sct.connect('text-changed', () => {
+                if (this.container !== container || !this.isOpen) return;
                 this.query = searchEntry.get_text();
                 this.page = 0;
-                this._renderResultsFn?.();
+                this._cancelSearchDebounce();
+                this._searchDebounceId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 70, () => {
+                    this._searchDebounceId = 0;
+                    if (this.container === container && this.isOpen) this._renderResultsFn?.();
+                    return GLib.SOURCE_REMOVE;
+                });
+            });
+            searchEntry.connect('destroy', () => {
+                if (this.container === container) this._cancelSearchDebounce();
             });
             sct.connect('activate', () => {
+                if (this.container !== container || !this.isOpen) return;
+                const hadPendingSearch = Boolean(this._searchDebounceId);
+                this._cancelSearchDebounce();
                 const typed = searchEntry.get_text().trim();
-                if (!typed) return;
-                if (effectiveBackend === 'openai') {
+                if (typed && effectiveBackend === 'openai') {
                     this._registry.updateBackendProfile('openai', {model: typed}, {recordRecent: true});
                     this.toggle(false);
+                } else if (hadPendingSearch) {
+                    this._renderResultsFn?.();
                 }
             });
             this.container.add_child(searchEntry);
@@ -339,15 +374,35 @@ export class ModelPickerController {
         });
         resultsScroll.set_child(resultsSection);
         let lastPickerListWidth = 0;
-        resultsScroll.connect('notify::allocation', () => {
-            try {
-                const box = resultsScroll.get_allocation_box();
-                const w = Math.floor(box.x2 - box.x1);
-                if (w > 100 && w !== lastPickerListWidth) {
-                    lastPickerListWidth = w;
-                    resultsSection.set_width(w);
+        let nextWidth = 0;
+        let widthIdle = 0;
+        const cancelWidth = this._cancelPickerWidth = () => {
+            if (widthIdle) GLib.source_remove(widthIdle);
+            widthIdle = 0;
+        };
+        const widthSignal = resultsScroll.connect('notify::allocation', () => {
+            if (!this.isOpen || this._cancelPickerWidth !== cancelWidth) return;
+            const box = resultsScroll.get_allocation_box();
+            nextWidth = Math.floor(box.x2 - box.x1);
+            if (widthIdle || nextWidth <= 100 || nextWidth === lastPickerListWidth) return;
+            widthIdle = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                widthIdle = 0;
+                if (nextWidth > 100 && nextWidth !== lastPickerListWidth) {
+                    lastPickerListWidth = nextWidth;
+                    resultsSection.set_width(nextWidth);
                 }
-            } catch (_) {}
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+        let scrollDestroyed = false;
+        resultsScroll.connect('destroy', () => {
+            scrollDestroyed = true;
+            cancelWidth();
+        });
+        resultsSection.connect('destroy', () => {
+            cancelWidth();
+            if (!scrollDestroyed) resultsScroll.disconnect(widthSignal);
+            if (this._cancelPickerWidth === cancelWidth) this._cancelPickerWidth = null;
         });
         this.container.add_child(resultsScroll);
 
@@ -418,7 +473,7 @@ export class ModelPickerController {
             const liveState = this._buildCurrentPickerState();
             summaryLabel.text = [liveState.currentModelSummary, liveState.capabilityNotice].filter(Boolean).join(' · ');
             const eff = liveState.effectiveBackend;
-            const catalog = peekCachedBackendCatalog(eff);
+            const catalog = peekCachedBackendCatalog(eff, {dshPath: this._getStr('dsh-path', '')});
             const ranked = liveState.ranked;
             this.page = ranked.page;
 
@@ -526,29 +581,42 @@ export class ModelPickerController {
         };
 
         this._renderResultsFn = renderResultsSection;
-        const initialPeek = peekCachedBackendCatalog(effectiveBackend);
+        resultsSection.connect('destroy', () => {
+            if (this._renderResultsFn !== renderResultsSection) return;
+            this._renderResultsFn = null;
+            this._cancelSearchDebounce();
+        });
+        const initialPeek = peekCachedBackendCatalog(effectiveBackend, {dshPath: this._getStr('dsh-path', '')});
         if (
             effectiveBackend !== 'unconfigured' &&
             effectiveBackend !== 'openai' &&
-            (effectiveBackend === 'zcode' || !initialPeek.fromCache || initialPeek.stale)
+            (!initialPeek.fromCache || initialPeek.stale)
         ) {
-            this._refreshCatalogInBackground(effectiveBackend, effectiveBackend === 'zcode');
+            this._refreshCatalogInBackground(effectiveBackend, false);
         }
         renderResultsSection();
 
         this.container.add_child(footerRow);
     }
 
-    dispose() {
+    dispose({notify = true} = {}) {
+        this._cancelSearchDebounce();
+        this._cancelPickerWidth?.();
+        this._cancelPickerWidth = null;
+        if (this._containerDestroyId) {
+            this.container.disconnect(this._containerDestroyId);
+            this._containerDestroyId = 0;
+        }
         const wasOpen = this.isOpen;
         ++this._bgGen;
         try { this._activeCancellable?.cancel?.(); } catch (_) {}
         this._activeCancellable = null;
+        this._refreshing = false;
         this._renderResultsFn = null;
         this.container = null;
         this.chevronLabel = null;
         this.isOpen = false;
-        if (wasOpen) this._onToggle?.(false);
+        if (wasOpen && notify) this._onToggle?.(false);
         this._onToggle = null;
     }
 }

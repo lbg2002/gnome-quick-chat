@@ -7,11 +7,13 @@ import {
     buildCrossBackendPromptWithContext,
     getBackendCapabilities,
 } from '../protocol.js';
+import {resolveDesktopAssistantPrompt} from '../core/dshModelCatalog.js';
 
 export class BaseBackendAdapter {
-    constructor(backendId, {emitEvent = () => {}} = {}) {
+    constructor(backendId, {emitEvent = () => {}, removeTempFile = null} = {}) {
         this.backendId = String(backendId || 'unconfigured');
         this._emitEvent = emitEvent;
+        this._removeTempFile = removeTempFile;
         this._runtime = null;
         this._config = null;
         this._disposed = false;
@@ -60,6 +62,10 @@ export class BaseBackendAdapter {
         this._store = store;
     }
 
+    async ensureSessionLoaded(sessionStore, contextConfig = {}) {
+        await sessionStore?.load(this.backendId, contextConfig);
+    }
+
     async restoreSession(sessionStore, contextConfig = {}) {
         if (!sessionStore) {
             return {messages: [], remoteSessionId: ''};
@@ -88,6 +94,37 @@ export class BaseBackendAdapter {
             remoteId,
             prompt: remoteId ? desktopPrompt : buildCrossBackendPromptWithContext(store?.messages || [], desktopPrompt),
         };
+    }
+
+    persistUserTurnRecord(turnMeta, turn, promptText) {
+        this._store?.appendMessage({
+            id: turnMeta.userMessageId,
+            turnId: turn.id,
+            role: 'user',
+            content: promptText,
+            ...(turnMeta.displayUserText ? {displayText: turnMeta.displayUserText} : {}),
+            ...(turnMeta.userCreatedAt ? {createdAt: turnMeta.userCreatedAt} : {}),
+            ...(turnMeta.userTs ? {ts: turnMeta.userTs} : {}),
+        }, this.backendId, this._getSessionContextConfig());
+    }
+
+    cancelActiveCliTurn(turnId, onTerminateProcess) {
+        const active = this._turns?.activeTurn;
+        if (!active || active.finalized) return {aborted: false};
+        if (turnId && active.id !== String(turnId)) return {aborted: false, stale: true};
+        const context = this._getSessionContextConfig();
+        this._turns.cancelActiveTurn({
+            onPersistAssistant: message => this._store?.appendMessage(message, this.backendId, context),
+            onTerminateProcess: proc => onTerminateProcess(active, proc),
+            onCleanupTempFiles: files => files.forEach(this._removeTempFile),
+        });
+        this._store?.clearRemoteSessionId('turn_cancelled');
+        return {aborted: true, turnId: active.id};
+    }
+
+    composeAssistantInstructions(config, turnMeta) {
+        return [resolveDesktopAssistantPrompt(config?.assistantInstructions),
+            turnMeta?.memoryInstructions].filter(Boolean).join('\n');
     }
 
     async sendMessage(_turnRequest) {

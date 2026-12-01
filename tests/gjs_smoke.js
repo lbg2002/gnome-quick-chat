@@ -523,7 +523,7 @@ let mockHttpProc = null;
         try {
             memoryWriter._initWithRuntime(memoryRuntime, memoryConfig, tmpRoot, tmpRoot, 'memory-writer');
             memoryWriter._memory = sharedMemory;
-            await memoryWriter.request('prompt', {message: 'TEST_MEMORY_WRITE'});
+            await memoryWriter.request('prompt', {message: '记住预览工作流 TEST_MEMORY_WRITE'});
             for (let i = 0; i < 200 && !memoryWriterEvents.some(event => event.type === 'memory_notice'); i++) {
                 await sleepGjs(20);
             }
@@ -539,7 +539,7 @@ let mockHttpProc = null;
                 'New client received a matching Markdown excerpt in its normal request');
             await memoryReader.request('prompt', {message: '忘记测试笔记 TEST_MEMORY_FORGET', turnId: 'forget-a'});
             await waitForEventGjs(memoryReaderEvents, e => e.type === 'agent_settled' && e.turnId === 'forget-a');
-            await memoryReader.request('prompt', {message: 'TEST_MEMORY_AFTER_FORGET', turnId: 'follow-b'});
+            await memoryReader.request('prompt', {message: '检查预览配置 TEST_MEMORY_AFTER_FORGET', turnId: 'follow-b'});
             await waitForEventGjs(memoryReaderEvents, e => e.type === 'agent_settled' && e.turnId === 'follow-b');
             assert(!memoryReaderEvents.some(e => e.memoryTurnId === 'forget-a'), 'B settles while A still updates');
             const receipt = await waitForEventGjs(memoryReaderEvents, e => e.memoryTurnId === 'forget-a');
@@ -551,9 +551,9 @@ let mockHttpProc = null;
             assert(!(await sharedMemory.snapshot()).notes.has('memory://computer/preview.md') &&
                 !GLib.file_test(sharedMemory.path('computer', 'preview.md'), GLib.FileTest.EXISTS),
                 'Forgetting commits both note deletion and index update');
-            await memoryReader.request('prompt', {message: 'TEST_MEMORY_FAIL', turnId: 'fail-a'});
+            await memoryReader.request('prompt', {message: '记住预览配置 TEST_MEMORY_FAIL', turnId: 'fail-a'});
             await waitForEventGjs(memoryReaderEvents, e => e.type === 'agent_settled' && e.turnId === 'fail-a');
-            await memoryReader.request('prompt', {message: 'TEST_MEMORY_WRITE', turnId: 'commit-b'});
+            await memoryReader.request('prompt', {message: '记住预览工作流 TEST_MEMORY_WRITE', turnId: 'commit-b'});
             await waitForEventGjs(memoryReaderEvents, e => e.type === 'agent_settled' && e.turnId === 'commit-b');
             assert(!memoryReaderEvents.some(e => e.memoryTurnId === 'fail-a'), 'B is queued before A fails');
             const failure = await waitForEventGjs(memoryReaderEvents, e => e.memoryTurnId === 'fail-a');
@@ -630,7 +630,7 @@ let mockHttpProc = null;
                 {scope: 'computer', name: 'other.md', markdown: '最近确认过项目 B'},
             ]), () => true);
             memoryReader._memory = taskMemory;
-            await memoryReader.request('prompt', {message: '继续上次那个项目 TEST_RESUME_CHOICES', turnId: 'task-choices'});
+            await memoryReader.request('prompt', {message: '继续上次那个确认过的项目 TEST_RESUME_CHOICES', turnId: 'task-choices'});
             const choices = await waitForEventGjs(memoryReaderEvents, e => e.type === 'message_end' && e.turnId === 'task-choices');
             await waitForEventGjs(memoryReaderEvents, e => e.type === 'agent_settled' && e.turnId === 'task-choices');
             assert(choices.message.taskChoices?.join('/') === '项目 A/项目 B', 'Ambiguous continuation returns two choices');
@@ -731,7 +731,7 @@ let mockHttpProc = null;
 
         for (const writer of memoryBackends) {
             const memory = new MarkdownMemory(tmpRoot, GLib.build_filenamev([tmpRoot, 'from-' + writer]));
-            await runMemoryTurn(writer, memory, 'writer-' + writer, 'TEST_MEMORY_WRITE', {expectWrite: true});
+            await runMemoryTurn(writer, memory, 'writer-' + writer, '记住预览工作流 TEST_MEMORY_WRITE', {expectWrite: true});
             for (const reader of memoryBackends.filter(backend => backend !== writer)) {
                 const text = await runMemoryTurn(reader, memory, writer + '-to-' + reader, '查看 Verified 的记录 TEST_MEMORY_RECALL',
                     {displayUserText: '查看 Verified 的记录（带附件）'});
@@ -789,7 +789,7 @@ let mockHttpProc = null;
             assert(!/MissingId|WrongTurn|test-secret|testsecret|raw stdout|same-1/.test(encoded) &&
                 assistantReport === 'CLI main turn' && !Object.hasOwn(last.evidence, 'goalEvidence'),
                 backend + ' separates assistant claims, execution evidence and goal evidence');
-            await runMemoryTurn(backend, sharedMemory, 'without-evidence-' + backend, 'TEST_CLEAN_TURN',
+            await runMemoryTurn(backend, sharedMemory, 'without-evidence-' + backend, '检查项目配置 TEST_CLEAN_TURN',
                 {expectReview: true, priorBrowserReceipt: true});
             const clean = JSON.parse(Decoder.decode(GLib.file_get_contents(cliLogs[backend])[1]).trim().split('\n').at(-1));
             assert(clean.evidence.toolEvidence.length === 0 && clean.evidence.toolEvidenceIncomplete === false,

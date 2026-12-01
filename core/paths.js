@@ -3,7 +3,7 @@ import GLib from 'gi://GLib';
 import {expandHomePath} from '../protocol.js';
 import {resolveRealPathWithLinkOps} from './permissionPolicy.js';
 import {resolveSafeSessionPaths} from './sessionEngine.js';
-import {cleanupStaleRuntimeFilesWithEnv} from '../runtime/cliProcessRunner.js';
+import {cleanupStaleRuntimeFilesWithEnv, isManagedTempRuntimeFilename} from '../runtime/cliProcessRunner.js';
 
 export const APP_DIR_NAME = 'gnome-quick-chat';
 
@@ -123,18 +123,23 @@ export function setPrivateUnixMode(targetPath, mode) {
     }
 }
 
-/**
- * Returns a strictly user-private runtime directory (0700).
- * Refuses symlinked directories and never falls back to shared world-writable /tmp paths.
- */
-export function getPrivateRuntimeDir() {
+export function getPrivateRuntimeBaseDir(baseOverride = '') {
+    const override = String(baseOverride || '').trim();
+    if (override) return override;
     const xdgRuntime = GLib.get_user_runtime_dir();
-    const base = xdgRuntime &&
+    return xdgRuntime &&
         GLib.file_test(xdgRuntime, GLib.FileTest.IS_DIR) &&
         !GLib.file_test(xdgRuntime, GLib.FileTest.IS_SYMLINK)
         ? xdgRuntime
         : GLib.get_user_cache_dir();
+}
 
+/**
+ * Returns a strictly user-private runtime directory (0700).
+ * Refuses symlinked directories and never falls back to shared world-writable /tmp paths.
+ */
+export function getPrivateRuntimeDir(baseOverride = '') {
+    const base = getPrivateRuntimeBaseDir(baseOverride);
     if (!base || GLib.file_test(base, GLib.FileTest.IS_SYMLINK)) {
         throw new Error('运行时父目录不可信（存在符号链接）');
     }
@@ -331,9 +336,10 @@ export function writePrivateFileAsync(filePath, bytes, cancellable = null) {
  * preventing non-regular files (FIFOs, character/block devices, sockets, directories) or files
  * that grow after `stat()` from exhausting GNOME Shell memory or blocking on an endless stream (Stage R5).
  *
- * Returns `{exists, tooLarge, nonRegular, cancelled, permissionDenied, grewDuringRead, bytes, error}`.
+ * Returns `{exists, missing, tooLarge, nonRegular, cancelled, permissionDenied, grewDuringRead, bytes, error}`.
  */
-export function readFileBytesBoundedAsync(filePath, maxBytes = 4 * 1024 * 1024, cancellable = null) {
+export function readFileBytesBoundedAsync(filePath, maxBytes = 4 * 1024 * 1024, cancellable = null,
+    {rejectSymlinks = false} = {}) {
     if (!filePath) {
         return Promise.resolve({
             exists: false,
@@ -369,6 +375,9 @@ export function readFileBytesBoundedAsync(filePath, maxBytes = 4 * 1024 * 1024, 
                 error: '读取已取消',
             };
         }
+        if (err?.matches?.(Gio.io_error_quark(), Gio.IOErrorEnum.NOT_FOUND)) {
+            return {exists: false, missing: true, bytes: null, error: '文件不存在'};
+        }
         const msg = String(err?.message || err || '');
         if (/eacces|eperm|permission denied|权限/i.test(msg) || err?.code === 'EACCES' || err?.code === 'EPERM') {
             return {
@@ -398,8 +407,8 @@ export function readFileBytesBoundedAsync(filePath, maxBytes = 4 * 1024 * 1024, 
 
     return new Promise(resolve => {
         gfile.query_info_async(
-            'standard::type,standard::size,unix::mode',
-            Gio.FileQueryInfoFlags.NONE,
+            'standard::type,standard::size,unix::mode,id::file',
+            rejectSymlinks ? Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS : Gio.FileQueryInfoFlags.NONE,
             GLib.PRIORITY_DEFAULT,
             cancellable,
             (f, infoRes) => {
@@ -560,7 +569,28 @@ export function readFileBytesBoundedAsync(filePath, maxBytes = 4 * 1024 * 1024, 
                         });
                     };
 
-                    readNextChunk();
+                    if (!rejectSymlinks) {
+                        readNextChunk();
+                        return;
+                    }
+
+                    // The path may have changed between the no-follow query and open.
+                    stream.query_info_async('id::file,standard::type', GLib.PRIORITY_DEFAULT, cancellable,
+                        (openedStream, result) => {
+                            try {
+                                const opened = openedStream.query_info_finish(result);
+                                const originalId = info.get_attribute_string('id::file');
+                                if (!originalId || opened.get_attribute_string('id::file') !== originalId ||
+                                    opened.get_file_type() !== Gio.FileType.REGULAR) {
+                                    closeAndResolve({exists: true, bytes: null, error: '打开期间文件已变化'});
+                                    return;
+                                }
+                            } catch (err) {
+                                closeAndResolve(classifyGioError(err));
+                                return;
+                            }
+                            readNextChunk();
+                        });
                 });
             }
         );
@@ -627,4 +657,85 @@ export function cleanupStaleRuntimeFiles(maxAgeMs = 3600 * 1000) {
     };
 
     return cleanupStaleRuntimeFilesWithEnv(runtimeDir, fsAdapter, {maxAgeMs});
+}
+
+export async function cleanupStaleRuntimeFilesAsync({
+    maxAgeMs = 3600 * 1000,
+    cancellable = null,
+    runtimeBaseDir = '',
+} = {}) {
+    const removed = [];
+    const skipped = [];
+    let completed = false;
+    let failed = false;
+    if (!Number.isFinite(maxAgeMs) || maxAgeMs < 0 || cancellable?.is_cancelled()) return {removed, skipped, completed};
+
+    const nowMs = Date.now();
+    const attrs = 'standard::name,standard::type,time::modified,time::modified-usec';
+    const dirAttrs = 'standard::type,id::file,unix::mode';
+    const noFollow = Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS;
+    const priority = GLib.PRIORITY_DEFAULT_IDLE;
+    const finishAsync = (object, method, args, token = cancellable) => new Promise((resolve, reject) => {
+        object[`${method}_async`](...args, priority, token, (source, result) => {
+            try { resolve(source[`${method}_finish`](result)); }
+            catch (err) { reject(err); }
+        });
+    });
+    const isStaleRegularFile = info => {
+        if (info.get_file_type() !== Gio.FileType.REGULAR) return false;
+        const modified = info.get_modification_date_time();
+        return modified !== null && nowMs - (modified.to_unix() * 1000 + modified.get_microsecond() / 1000) > maxAgeMs;
+    };
+
+    let enumerator = null;
+    try {
+        const dir = Gio.File.new_for_path(getPrivateRuntimeDir(runtimeBaseDir));
+        const privateDirectoryId = info =>
+            info.get_file_type() === Gio.FileType.DIRECTORY &&
+            (info.get_attribute_uint32('unix::mode') & 0o777) === 0o700
+                ? info.get_attribute_string('id::file') : null;
+        const directoryId = privateDirectoryId(await finishAsync(dir, 'query_info', [dirAttrs, noFollow]));
+        if (!directoryId) return {removed, skipped, completed};
+        enumerator = await finishAsync(dir, 'enumerate_children', [attrs, noFollow]);
+        while (!cancellable?.is_cancelled()) {
+            const entries = await finishAsync(enumerator, 'next_files', [32]);
+            if (!entries.length) {
+                completed = !failed && !cancellable?.is_cancelled();
+                break;
+            }
+            for (const info of entries) {
+                if (cancellable?.is_cancelled()) break;
+                const name = info.get_name();
+                if (name !== name.trim() || !isManagedTempRuntimeFilename(name) || !isStaleRegularFile(info)) {
+                    skipped.push(name);
+                    continue;
+                }
+                const file = dir.get_child(name);
+                try {
+                    // Recheck candidates that may have changed since enumeration.
+                    const parent = await finishAsync(dir, 'query_info', [dirAttrs, noFollow]);
+                    if (privateDirectoryId(parent) !== directoryId) return {removed, skipped, completed};
+                    const current = await finishAsync(file, 'query_info', [attrs, noFollow]);
+                    const path = file.get_path();
+                    // unlink cannot remove a directory substituted after the type check.
+                    if (!isStaleRegularFile(current) || cancellable?.is_cancelled()) {
+                        skipped.push(name);
+                    } else if (GLib.unlink(path) === 0) {
+                        removed.push(path);
+                    } else {
+                        failed = true;
+                        skipped.push(name);
+                    }
+                } catch (_) {
+                    failed = true;
+                    skipped.push(name);
+                }
+            }
+        }
+    } catch (_) {
+        // Cleanup is best-effort, including when startup is cancelled.
+    } finally {
+        if (enumerator) await finishAsync(enumerator, 'close', [], null).catch(() => { completed = false; });
+    }
+    return {removed, skipped, completed};
 }

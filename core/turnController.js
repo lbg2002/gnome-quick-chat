@@ -75,6 +75,62 @@ function truncateUtf8ToBytes(str, maxBytes, suffix = '') {
     };
 }
 
+function updateTurnSegment(turn, kind, segmentId, value, maxBytes, suffix, append) {
+    const segments = turn[`${kind}Segments`];
+    const segmentBytes = turn[`${kind}SegmentBytes`];
+    const collapsedKeysProp = `${kind}CollapsedKeys`;
+    const bytesUsedKey = `${kind}BytesUsed`;
+    const truncatedKey = `${kind}BudgetTruncated`;
+    const key = String(segmentId || '__primary__');
+    if (!append && turn[truncatedKey] && segments.size === 1 && segments.has('__primary__') &&
+        (key === '__primary__' || turn[collapsedKeysProp]?.has(key))) {
+        segments.clear();
+        segmentBytes.clear();
+        turn[bytesUsedKey] = 0;
+        turn[collapsedKeysProp]?.clear();
+    }
+    const previous = segments.get(key) || '';
+    const oldBytes = segmentBytes.get(key) || 0;
+    const next = append ? previous + value : value;
+    const joinsSurrogates = append &&
+        /[\uD800-\uDBFF]/.test(previous.slice(-1)) && /^[\uDC00-\uDFFF]/.test(value);
+    const nextBytes = append && !joinsSurrogates
+        ? oldBytes + UTF8_ENCODER.encode(value).byteLength
+        : UTF8_ENCODER.encode(next).byteLength;
+
+    let totalBytes = turn[bytesUsedKey] - oldBytes + nextBytes;
+    const hasOtherText = turn[bytesUsedKey] > oldBytes;
+    if (hasOtherText && Boolean(oldBytes) !== Boolean(nextBytes)) {
+        totalBytes += nextBytes ? 2 : -2;
+    }
+    segments.set(key, next);
+    segmentBytes.set(key, nextBytes);
+    const aggregated = segments.size === 1
+        ? next
+        : Array.from(segments.values()).filter(Boolean).join('\n\n');
+    if (joinsSurrogates || totalBytes > maxBytes) {
+        const capped = truncateUtf8ToBytes(aggregated, maxBytes, suffix);
+        totalBytes = capped.byteLength;
+        if (capped.truncated) {
+            const collapsed = turn[collapsedKeysProp] || (turn[collapsedKeysProp] = new Set());
+            for (const segKey of segments.keys()) {
+                collapsed.add(segKey);
+            }
+            turn[truncatedKey] = true;
+            turn[bytesUsedKey] = totalBytes;
+            segments.clear();
+            segmentBytes.clear();
+            segments.set('__primary__', capped.text);
+            segmentBytes.set('__primary__', totalBytes);
+            return capped.text;
+        }
+    }
+    turn[truncatedKey] = false;
+    turn[collapsedKeysProp]?.clear();
+    turn[bytesUsedKey] = totalBytes;
+    return aggregated;
+}
+
 export class TurnController {
     constructor(onEvent, budgets = {}) {
         this._onEvent = onEvent;
@@ -139,6 +195,8 @@ export class TurnController {
             thinking: '',
             textSegments: new Map(),
             thinkingSegments: new Map(),
+            textSegmentBytes: new Map(),
+            thinkingSegmentBytes: new Map(),
             textBytesUsed: 0,
             thinkingBytesUsed: 0,
             toolEventsBytesUsed: 0,
@@ -679,24 +737,11 @@ export class TurnController {
         if (turn.textBudgetTruncated) {
             return true;
         }
-        const segKey = String(segmentId || '__primary__');
-        turn.textSegments.set(segKey, (turn.textSegments.get(segKey) || '') + delta);
-        let aggregated = turn.textSegments.size <= 1
-            ? (turn.textSegments.get(segKey) || '')
-            : Array.from(turn.textSegments.values()).filter(Boolean).join('\n\n');
         const maxBytes = Math.max(1024, Number(turn.budgets?.maxTurnTextBytes) || DEFAULT_TURN_BUDGETS.maxTurnTextBytes);
-        const capped = truncateUtf8ToBytes(
-            aggregated,
-            maxBytes,
-            '\n\n… [输出已达单轮内存上限，已截断]'
+        const aggregated = updateTurnSegment(
+            turn, 'text', segmentId, delta, maxBytes,
+            '\n\n… [输出已达单轮内存上限，已截断]', true
         );
-        if (capped.truncated) {
-            turn.textBudgetTruncated = true;
-            aggregated = capped.text;
-            turn.textSegments.clear();
-            turn.textSegments.set('__primary__', aggregated);
-        }
-        turn.textBytesUsed = capped.byteLength;
         return this._applyAggregatedText(turn, aggregated);
     }
 
@@ -705,26 +750,11 @@ export class TurnController {
         if (turn.pendingApprovals.size === 0 && turn.state !== 'cancelling') {
             turn.state = 'streaming';
         }
-        const segKey = String(segmentId || '__primary__');
-        turn.textSegments.set(segKey, nextText);
-        let aggregated = turn.textSegments.size <= 1
-            ? nextText
-            : Array.from(turn.textSegments.values()).filter(Boolean).join('\n\n');
         const maxBytes = Math.max(1024, Number(turn.budgets?.maxTurnTextBytes) || DEFAULT_TURN_BUDGETS.maxTurnTextBytes);
-        const capped = truncateUtf8ToBytes(
-            aggregated,
-            maxBytes,
-            '\n\n… [输出已达单轮内存上限，已截断]'
+        const aggregated = updateTurnSegment(
+            turn, 'text', segmentId, nextText, maxBytes,
+            '\n\n… [输出已达单轮内存上限，已截断]', false
         );
-        if (capped.truncated) {
-            turn.textBudgetTruncated = true;
-            aggregated = capped.text;
-            turn.textSegments.clear();
-            turn.textSegments.set('__primary__', aggregated);
-        } else {
-            turn.textBudgetTruncated = false;
-        }
-        turn.textBytesUsed = capped.byteLength;
         return this._applyAggregatedText(turn, aggregated);
     }
 
@@ -736,24 +766,11 @@ export class TurnController {
         if (turn.thinkingBudgetTruncated) {
             return true;
         }
-        const segKey = String(segmentId || '__primary__');
-        turn.thinkingSegments.set(segKey, (turn.thinkingSegments.get(segKey) || '') + delta);
-        let aggregated = turn.thinkingSegments.size <= 1
-            ? (turn.thinkingSegments.get(segKey) || '')
-            : Array.from(turn.thinkingSegments.values()).filter(Boolean).join('\n\n');
         const maxBytes = Math.max(1024, Number(turn.budgets?.maxTurnThinkingBytes) || DEFAULT_TURN_BUDGETS.maxTurnThinkingBytes);
-        const capped = truncateUtf8ToBytes(
-            aggregated,
-            maxBytes,
-            '\n\n… [思考过程已达单轮内存上限，已截断]'
+        const aggregated = updateTurnSegment(
+            turn, 'thinking', segmentId, delta, maxBytes,
+            '\n\n… [思考过程已达单轮内存上限，已截断]', true
         );
-        if (capped.truncated) {
-            turn.thinkingBudgetTruncated = true;
-            aggregated = capped.text;
-            turn.thinkingSegments.clear();
-            turn.thinkingSegments.set('__primary__', aggregated);
-        }
-        turn.thinkingBytesUsed = capped.byteLength;
         return this._applyAggregatedThinking(turn, aggregated);
     }
 
@@ -762,26 +779,11 @@ export class TurnController {
         if (turn.pendingApprovals.size === 0 && turn.state !== 'cancelling') {
             turn.state = 'streaming';
         }
-        const segKey = String(segmentId || '__primary__');
-        turn.thinkingSegments.set(segKey, nextThinking);
-        let aggregated = turn.thinkingSegments.size <= 1
-            ? nextThinking
-            : Array.from(turn.thinkingSegments.values()).filter(Boolean).join('\n\n');
         const maxBytes = Math.max(1024, Number(turn.budgets?.maxTurnThinkingBytes) || DEFAULT_TURN_BUDGETS.maxTurnThinkingBytes);
-        const capped = truncateUtf8ToBytes(
-            aggregated,
-            maxBytes,
-            '\n\n… [思考过程已达单轮内存上限，已截断]'
+        const aggregated = updateTurnSegment(
+            turn, 'thinking', segmentId, nextThinking, maxBytes,
+            '\n\n… [思考过程已达单轮内存上限，已截断]', false
         );
-        if (capped.truncated) {
-            turn.thinkingBudgetTruncated = true;
-            aggregated = capped.text;
-            turn.thinkingSegments.clear();
-            turn.thinkingSegments.set('__primary__', aggregated);
-        } else {
-            turn.thinkingBudgetTruncated = false;
-        }
-        turn.thinkingBytesUsed = capped.byteLength;
         return this._applyAggregatedThinking(turn, aggregated);
     }
 

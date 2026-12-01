@@ -15,7 +15,6 @@ import {
     cleanDshModelId,
     extractDshPiAiProviders,
     normalizeDshProviderId,
-    resolveDesktopAssistantPrompt,
 } from '../core/dshModelCatalog.js';
 import {DshSdkTurn} from '../runtime/dshSdk.js';
 import {validateCliPromptLength} from '../runtime/cliProcessRunner.js';
@@ -23,7 +22,7 @@ import {spawnManagedCliTurn, terminateTurnProcess} from '../runtime/processManag
 
 export class DshAdapter extends BaseBackendAdapter {
     constructor({turns, store, getSessionContextConfig, emitEvent} = {}) {
-        super('dsh', {emitEvent});
+        super('dsh', {emitEvent, removeTempFile: removeFileQuietly});
         this._turns = turns;
         this._store = store;
         this._getSessionContextConfig = getSessionContextConfig || (() => ({}));
@@ -76,8 +75,7 @@ export class DshAdapter extends BaseBackendAdapter {
         let rawArgv;
         try {
             validateCliPromptLength(cliPrompt, {viaArgv: false});
-            const persona = [resolveDesktopAssistantPrompt(this._config?.assistantInstructions),
-                turnMeta.memoryInstructions].filter(Boolean).join('\n');
+            const persona = this.composeAssistantInstructions(this._config, turnMeta);
             const configuredModel = String(this._config?.model || '').trim();
             const configuredProvider = normalizeDshProviderId(this._config?.provider);
             const catalog = sdk && !configuredModel
@@ -136,8 +134,8 @@ export class DshAdapter extends BaseBackendAdapter {
             }
         } catch (err) {
             turn.tempFiles.splice(0).forEach(removeFileQuietly);
-            this._store?.clearRemoteSessionId('prep_failed');
             if (this._turns.isCurrent(turn)) {
+                this._store?.clearRemoteSessionId('prep_failed');
                 this._turns.finalizeTurn(turn, {
                     status: turn.aborted ? 'cancelled' : 'failed',
                     errorText: turn.aborted ? '' : err.message,
@@ -147,15 +145,7 @@ export class DshAdapter extends BaseBackendAdapter {
             throw err;
         }
 
-        this._store?.appendMessage({
-            id: turnMeta.userMessageId,
-            turnId: turn.id,
-            role: 'user',
-            content: budgetCheck.promptText,
-            ...(turnMeta.displayUserText ? {displayText: turnMeta.displayUserText} : {}),
-            ...(turnMeta.userCreatedAt ? {createdAt: turnMeta.userCreatedAt} : {}),
-            ...(turnMeta.userTs ? {ts: turnMeta.userTs} : {}),
-        }, 'dsh', this._getSessionContextConfig());
+        this.persistUserTurnRecord(turnMeta, turn, budgetCheck.promptText);
 
         return spawnManagedCliTurn({
             backend: 'dsh',
@@ -182,27 +172,87 @@ export class DshAdapter extends BaseBackendAdapter {
         });
     }
 
-    async respondPermission(request = {}) {
+    respondPermission(request = {}) {
         const turn = this._turns.activeTurn;
-        if (!turn?.dshSdk || !this._turns.isCurrent(turn) || request.turnId !== turn.id) {
-            return {sent: false};
+        const cleanTurnId = String(request.turnId || '').trim();
+        const cleanReqId = String(request.requestId || '').trim();
+        if (!turn?.dshSdk || !this._turns.isCurrent(turn)) {
+            return Promise.resolve({sent: false, rejected: 'no_active_turn_or_request_id'});
         }
-        const response = await turn.dshSdk.respond(request);
-        if (response.event && this._turns.isCurrent(turn)) turn.applyInteractionResolution?.(response.event);
-        return {sent: response.sent, phase: response.event ? 'delivered' : 'awaiting_ack'};
+        if (cleanTurnId !== turn.id) {
+            return Promise.resolve({sent: false, rejected: 'turn_id_mismatch'});
+        }
+        const entry = this._turns.getApprovalEntry(turn, cleanReqId);
+        if (!turn.pendingApprovals.has(cleanReqId) || !entry) {
+            return Promise.resolve({sent: false, rejected: 'unknown_or_already_resolved_request'});
+        }
+        if (request.alwaysAllow) {
+            return Promise.resolve({sent: false, rejected: 'session_rule_not_allowed'});
+        }
+        const {decision, ackTimeoutMs} = request;
+        if (entry.state === 'sending_approval' || entry.state === 'awaiting_ack') {
+            if (entry.requestedDecision === decision && entry.inFlightPromise) return entry.inFlightPromise;
+            return Promise.resolve({sent: false, rejected: 'approval_already_in_flight'});
+        }
+
+        entry.state = 'sending_approval';
+        entry.requestedDecision = decision;
+        entry.inFlightPromise = Promise.resolve().then(async () => {
+            let response;
+            try {
+                if (this._turns.isCurrent(turn) && entry.state === 'sending_approval') {
+                    response = await turn.dshSdk.respond({...request, requestId: cleanReqId, turnId: cleanTurnId});
+                }
+            } finally {
+                if (response?.alreadyDelivered) {
+                    entry.state = 'ack_timeout';
+                    entry.inFlightPromise = null;
+                } else if (!response?.sent && entry.state === 'sending_approval') {
+                    entry.state = 'pending_approval';
+                    entry.inFlightPromise = null;
+                }
+            }
+            if (!response?.sent) {
+                if (response?.alreadyDelivered) {
+                    return {
+                        sent: false,
+                        alreadyDelivered: true,
+                        rejected: response.rejected || 'already_sent_awaiting_backend',
+                    };
+                }
+                return {sent: false};
+            }
+            if (response.event) {
+                if (this._turns.isCurrent(turn)) turn.applyInteractionResolution?.(response.event);
+                return {sent: true, phase: 'delivered'};
+            }
+
+            const marked = this._turns.markApprovalWriteCompleted(turn, cleanReqId);
+            if (!marked.ok || marked.alreadySettled) {
+                return {sent: true, phase: 'delivered'};
+            }
+            const delay = Number.isFinite(ackTimeoutMs) && ackTimeoutMs > 0
+                ? ackTimeoutMs : Number(this._config?.approvalAckTimeoutMs || 8000);
+            let timerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
+                timerId = 0;
+                entry.clearAckTimer = null;
+                if (entry.state === 'awaiting_ack') {
+                    this._turns.markApprovalAckTimedOut(turn, cleanReqId, 'dsh_ack_timeout');
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+            entry.clearAckTimer = () => {
+                if (timerId) {
+                    GLib.source_remove(timerId);
+                    timerId = 0;
+                }
+            };
+            return {sent: true, phase: 'awaiting_ack'};
+        });
+        return entry.inFlightPromise;
     }
 
     async cancel(turnId = '') {
-        const active = this._turns?.activeTurn;
-        if (!active || active.finalized) return {aborted: false};
-        if (turnId && active.id !== String(turnId)) return {aborted: false, stale: true};
-        const ctx = this._getSessionContextConfig();
-        this._turns.cancelActiveTurn({
-            onPersistAssistant: msg => this._store?.appendMessage(msg, 'dsh', ctx),
-            onTerminateProcess: proc => terminateTurnProcess(active, proc),
-            onCleanupTempFiles: files => files.forEach(removeFileQuietly),
-        });
-        this._store?.clearRemoteSessionId('turn_cancelled');
-        return {aborted: true, turnId: active.id};
+        return this.cancelActiveCliTurn(turnId, terminateTurnProcess);
     }
 }

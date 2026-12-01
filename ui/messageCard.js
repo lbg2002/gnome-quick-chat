@@ -5,6 +5,7 @@ import St from 'gi://St';
 import {
     computeAdaptiveRenderDelayMs,
     formatMessageTimestamp,
+    getToolTraceIndex,
     releaseCardRuntimeReferences,
     resolveAssistantDisplayModel,
 } from '../core/renderScheduler.js';
@@ -66,6 +67,12 @@ export class MessageCardFactory {
             });
         }
         if (btn._copyResetTimer) this._clearTimer(btn._copyResetTimer);
+        if (!btn._copyDestroyId) {
+            btn._copyDestroyId = btn.connect('destroy', () => {
+                if (btn._copyResetTimer) this._clearTimer(btn._copyResetTimer);
+                btn._copyResetTimer = 0;
+            });
+        }
         btn._copyResetTimer = this._scheduleTimeout(1400, () => {
             btn._copyResetTimer = 0;
             try {
@@ -76,9 +83,7 @@ export class MessageCardFactory {
     }
 
     renderCardBody(card) {
-        const pendingNode = card.toolNodes?.find(
-            n => n.status === 'pending_approval' || n.status === 'sending_approval'
-        );
+        const pendingNode = getToolTraceIndex(card)?.pending.values().next().value;
         const placeholderText = pendingNode
             ? (pendingNode.isQuestion
                 ? '请在输入框旁的问题卡片中选择或输入您的回答…'
@@ -95,10 +100,10 @@ export class MessageCardFactory {
             placeholderText,
             isStreaming,
             isFinal: !isStreaming,
-            onCreateCodeCopyButton: getCodeTextFn => {
-                const codeCopyBtn = createStButton('复制代码', () => {
-                    this.copyWithFeedback(codeCopyBtn, getCodeTextFn, '复制代码');
-                }, 'qc-copy-btn', '复制代码片段');
+            onCreateCodeCopyButton: (getCopyText, label = '复制代码', tooltip = '复制代码片段') => {
+                const codeCopyBtn = createStButton(label, () => {
+                    this.copyWithFeedback(codeCopyBtn, getCopyText, label);
+                }, 'qc-copy-btn', tooltip);
                 return codeCopyBtn;
             },
         });
@@ -113,18 +118,19 @@ export class MessageCardFactory {
         card.replyDetails = null;
         if (!memoryReferences.length && !taskChoices.length && !taskProgress) return;
 
-        const details = new St.BoxLayout({orientation: V, x_expand: true});
+        const details = new St.BoxLayout({orientation: V, x_expand: true, style_class: 'qc-reply-details'});
         if (memoryReferences.length) {
             const names = memoryReferences.map(address => {
                 const [scope, name] = address.slice('memory://'.length).split('/');
                 return (scope === 'project' ? '项目 / ' : '电脑 / ') + name;
             }).join('、');
-            const sources = createWrapLabel([memoryReason, names].filter(Boolean).join('\n'), 'qc-time');
+            const sources = createWrapLabel([memoryReason, names].filter(Boolean).join('\n'), 'qc-memory-sources');
             sources.hide();
             const toggle = createStButton('参考了记忆 ▾', () => {
                 sources.visible = !sources.visible;
                 toggle.label = sources.visible ? '参考了记忆 ▴' : '参考了记忆 ▾';
-            }, 'qc-copy-btn', '查看这条回答参考的记忆');
+            }, 'qc-memory-pill', '查看这条回答参考的记忆');
+            toggle.x_align = Clutter.ActorAlign.START;
             details.add_child(toggle);
             details.add_child(sources);
         }
@@ -133,14 +139,14 @@ export class MessageCardFactory {
             if (taskProgress.completed.length) lines.push('已完成的工具调用 · ' + taskProgress.completed.join('、'));
             if (taskProgress.blocked.length) lines.push('遇到问题 · ' + taskProgress.blocked.join('、'));
             if (taskProgress.unconfirmed?.length) lines.push('结果未确认 · ' + taskProgress.unconfirmed.join('、'));
-            details.add_child(createWrapLabel(lines.join('\n'), 'qc-time'));
+            details.add_child(createWrapLabel(lines.join('\n'), 'qc-task-progress'));
         }
         for (const choice of taskChoices) {
             const choiceLbl = createWrapLabel(choice, '');
             choiceLbl.x_align = Clutter.ActorAlign.START;
             choiceLbl.y_align = Clutter.ActorAlign.CENTER;
             const choiceBtn = new St.Button({
-                style_class: 'qc-copy-btn',
+                style_class: 'qc-task-choice-btn',
                 can_focus: true,
                 reactive: true,
                 track_hover: true,
@@ -251,8 +257,6 @@ export class MessageCardFactory {
             selectedNodeId: null,
             _lastSelectedNodeId: null,
             _lastThinkingDotKey: '',
-            _lastFoldCount: 0,
-            _lastIsFolded: false,
             hoveredNodeId: null,
             activeTool: false,
             traceBox: null,
@@ -291,7 +295,7 @@ export class MessageCardFactory {
         };
 
         if (role === 'user' && this._onEditUserCard) {
-            const editBtn = createStButton('✎', () => this._onEditUserCard(card), 'qc-copy-btn', '编辑此问题并从此处重新生成');
+            const editBtn = createStButton('✎', () => this._onEditUserCard(card), 'qc-card-action-btn', '编辑此问题并从此处重新生成');
             top.add_child(editBtn);
         }
 
@@ -300,20 +304,20 @@ export class MessageCardFactory {
                 const continueBtn = createStButton(
                     '⤵ 继续',
                     () => this._onContinueAssistantCard(card),
-                    'qc-copy-btn',
+                    'qc-card-action-btn',
                     '继续生成未完成或截断的回答'
                 );
                 card.continueBtn = continueBtn;
                 card.syncContinueVisibility();
                 top.add_child(continueBtn);
             }
-            const retryBtn = createStButton('↻', () => this._onRetryAssistantCard(card), 'qc-copy-btn', '使用原问题在当前历史位置重新生成');
+            const retryBtn = createStButton('↻', () => this._onRetryAssistantCard(card), 'qc-card-action-btn', '使用原问题在当前历史位置重新生成');
             top.add_child(retryBtn);
         }
 
         const copyBtn = createStButton('复制', () => {
             this.copyWithFeedback(copyBtn, () => card.text, '复制');
-        }, 'qc-copy-btn', '复制消息原文');
+        }, 'qc-card-action-btn', '复制消息原文');
         card.copyBtn = copyBtn;
         top.add_child(copyBtn);
         box.add_child(top);

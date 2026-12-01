@@ -157,23 +157,39 @@ export function classifyTextSnippet(rawText, {fromPrimarySelection = false, sour
     };
 }
 
+export function countLines(text) {
+    let count = 1;
+    for (let end = text.indexOf('\n'); end !== -1; end = text.indexOf('\n', end + 1)) count++;
+    return count;
+}
+
+export function extractFirstNonEmptyLine(text) {
+    const clean = String(text || '').trimStart();
+    const end = clean.indexOf('\n');
+    return (end === -1 ? clean : clean.slice(0, end)).trimEnd();
+}
+
+export function sliceFirstLines(text, maxLines, maxChars = text.length) {
+    if (maxLines <= 0) return '';
+    const prefix = text.slice(0, maxChars);
+    let end = -1;
+    for (let line = 0; line < maxLines; line++) {
+        end = prefix.indexOf('\n', end + 1);
+        if (end === -1) return prefix;
+    }
+    return prefix.slice(0, end);
+}
+
 export function buildAttachmentPreview(text, maxLines = PREVIEW_MAX_LINES, maxChars = PREVIEW_MAX_CHARS) {
     const clean = String(text || '').trim();
     if (!clean) return '（空内容）';
-    const lines = clean.split('\n');
-    const slicedLines = lines.slice(0, maxLines).join('\n');
-    const truncatedByLines = lines.length > maxLines;
-    if (slicedLines.length > maxChars) {
-        return `${slicedLines.slice(0, maxChars)}…`;
-    }
-    return truncatedByLines ? `${slicedLines}\n…（共 ${lines.length} 行）` : slicedLines;
+    const prefix = sliceFirstLines(clean, maxLines, maxChars + 1);
+    if (prefix.length > maxChars) return `${prefix.slice(0, maxChars)}…`;
+    return prefix.length < clean.length ? `${prefix}\n…（共 ${countLines(clean)} 行）` : prefix;
 }
 
 function summarizeSnippetTitle(text) {
-    const firstNonEmpty = String(text || '')
-        .split('\n')
-        .map(l => l.trim())
-        .find(Boolean) || '文本片段';
+    const firstNonEmpty = extractFirstNonEmptyLine(text) || '文本片段';
     return firstNonEmpty.length > 26 ? `${firstNonEmpty.slice(0, 26)}…` : firstNonEmpty;
 }
 
@@ -456,7 +472,7 @@ export class AttachmentManager {
             };
         }
 
-        const lineCount = text.split('\n').length;
+        const lineCount = countLines(text);
         const item = {
             id: `att_${nextAttachmentSeq++}`,
             kind: classified.kind,
@@ -598,7 +614,7 @@ export class AttachmentManager {
             };
         }
 
-        const lineCount = decodedText.split('\n').length;
+        const lineCount = countLines(decodedText);
         const item = {
             id: `att_${nextAttachmentSeq++}`,
             kind: 'file_content',
@@ -667,7 +683,7 @@ export class AttachmentManager {
         item.text = text;
         item.payloadBytes = textBytes;
         item.sourceLabel = '文件引用（正文）';
-        item.sizeLabel = `${formatByteSize(textBytes)} · ${text.split('\n').length} 行`;
+        item.sizeLabel = `${formatByteSize(textBytes)} · ${countLines(text)} 行`;
         item.warning = '';
         item.previewText = buildAttachmentPreview(text);
         return {ok: true, mode: 'file_content', warning: '', item};

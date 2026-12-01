@@ -1732,7 +1732,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
 
             syncBackendCapabilitiesUi(eff);
 
-            const cached = peekCachedBackendCatalog(eff);
+            const cached = peekCachedBackendCatalog(eff, {dshPath: getStr('dsh-path', '')});
             currentCatalog = cached;
             if (!isOpenAI && !isUnconfigured && (!cached.fromCache || cached.stale) && !skipAsyncRefresh) {
                 const bgGen = ++catalogBgGen;

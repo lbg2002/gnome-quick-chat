@@ -1,8 +1,8 @@
 import Clutter from 'gi://Clutter';
 import Pango from 'gi://Pango';
 import St from 'gi://St';
-import {StreamingMarkdownParser} from '../core/markdownStreamParser.js';
-import {formatDisplayBufferWithCap, UI_BUFFER_CAPS} from '../core/renderScheduler.js';
+import {parseMarkdownBlocks, StreamingMarkdownParser} from '../core/markdownStreamParser.js';
+import {updateDisplayPreview, UI_BUFFER_CAPS} from '../core/renderScheduler.js';
 
 const V = Clutter.Orientation.VERTICAL;
 const H = Clutter.Orientation.HORIZONTAL;
@@ -24,47 +24,181 @@ export function createWrapLabel(text, styleClass, selectable = true) {
     return label;
 }
 
-/**
- * Sets Pango markup strictly when the markup or fallback text actually changed,
- * avoiding redundant `Pango.parse_markup` + `ct.set_markup` layout passes on unchanged blocks!
- */
 export function setLabelMarkupSafe(label, pangoMarkup, fallbackPlainText) {
-    const nextMarkup = String(pangoMarkup ?? '');
-    const nextPlain = String(fallbackPlainText ?? '');
-    if (label._lastMarkup === nextMarkup && label._lastPlainText === nextPlain) {
-        return;
+    applyLabelMarkup(label, pangoMarkup, fallbackPlainText, false);
+}
+
+// The Markdown parser escapes user text and emits only fixed tags. Its inline
+// formatting passes can still produce overlapping tags on ambiguous input.
+function hasBalancedMarkdownTags(markup) {
+    const tags = /&(amp|lt|gt|quot);|<(\/?)(b|i|u|s|tt|small)>|[<&\0]/g;
+    const open = [];
+    for (let match; (match = tags.exec(markup)); ) {
+        if (match[1]) continue;
+        if (!match[3]) return false;
+        if (!match[2]) open.push(match[3]);
+        else if (open.pop() !== match[3]) return false;
     }
+    return open.length === 0;
+}
+
+function applyLabelMarkup(label, pangoMarkup, fallbackPlainText, fromMarkdown) {
+    const nextMarkup = String(pangoMarkup ?? '').toWellFormed();
+    const nextPlain = String(fallbackPlainText ?? '').toWellFormed();
+    if (label._lastMarkup === nextMarkup && label._lastPlainText === nextPlain) return;
     label._lastMarkup = nextMarkup;
     label._lastPlainText = nextPlain;
 
     const ct = label.clutter_text;
     try {
-        Pango.parse_markup(nextMarkup, -1, '\0');
-        if (!ct.use_markup) ct.use_markup = true;
-        ct.set_markup(nextMarkup);
+        // Clutter logs malformed markup without throwing. Parser output uses
+        // only the known tags and escaped entities, so it needs no Pango preflight.
+        const valid = fromMarkdown ? hasBalancedMarkdownTags(nextMarkup)
+            : !nextMarkup.includes('\0') && Pango.parse_markup(nextMarkup, -1, '\0')[0];
+        if (valid) {
+            ct.set_markup(nextMarkup);
+            return;
+        }
     } catch (_) {
-        ct.use_markup = false;
-        label.text = nextPlain;
+        // Pango raises GLib.MarkupError for malformed input.
     }
+    ct.use_markup = false;
+    label.text = nextPlain.replace(/\0/g, '\uFFFD');
 }
 
-function blockSignature(block) {
-    if (block.type === 'code') {
-        return `code:${block.lang || ''}:${block.code || ''}`;
+function matchesBlock(entry, block) {
+    if (block.type === 'table') {
+        return entry.type === 'table' && entry.rawText === block.raw &&
+            entry.tableBlock.rows.length === block.rows.length &&
+            (entry.tableBlock.truncatedRows || 0) === (block.truncatedRows || 0);
     }
-    return `text:${block.pango || block.raw || ''}`;
+    const content = block.type === 'code' ? block.code || '' : block.pango ?? '';
+    return entry.type === block.type && entry.contentLen === content.length &&
+        entry.lang === (block.lang || '') && entry.contentRef === content &&
+        (block.type === 'code' || entry.rawText === block.raw);
+}
+
+function rememberBlock(entry, block) {
+    if (block.type === 'table') {
+        entry.rawText = block.raw;
+        entry.tableBlock = block;
+        return entry;
+    }
+    entry.contentRef = block.type === 'code' ? block.code || '' : block.pango ?? '';
+    entry.contentLen = entry.contentRef.length;
+    entry.lang = block.lang || '';
+    entry.rawText = block.raw;
+    return entry;
 }
 
 function formatCodeForDisplay(rawCode, expanded = false) {
     const str = String(rawCode || '');
     if (!str) return ' ';
-    if (expanded || str.length <= MAX_CODE_BLOCK_DISPLAY_CHARS) {
-        return str;
-    }
-    return `${str.slice(0, MAX_CODE_BLOCK_DISPLAY_CHARS)}\n… [代码较长共 ${str.length} 字符，点击右上角「复制代码」可获取完整无损源码]`;
+    const truncated = !expanded && str.length > MAX_CODE_BLOCK_DISPLAY_CHARS;
+    const display = (truncated ? str.slice(0, MAX_CODE_BLOCK_DISPLAY_CHARS) : str)
+        .toWellFormed().replace(/\0/g, '\uFFFD');
+    if (!truncated) return display;
+    return `${display}\n… [代码较长共 ${str.length} 字符，点击右上角「复制代码」可获取完整无损源码]`;
 }
 
-function createBlockEntry(block, onCreateCopyButton, codeExpanded = false) {
+function updateTableGrid(entry, block) {
+    const previous = entry.tableBlock;
+    const count = block.headers.length;
+    const wide = count >= 4;
+    const sameSchema = previous && previous.headers.length === count &&
+        previous.alignments.every((alignment, col) => alignment === block.alignments[col]);
+    const titleText = block.truncatedRows > 0
+        ? `表格 · ${count} 列（仅展示前 ${block.rows.length} 行，完整内容请复制）`
+        : `表格 · ${count} 列`;
+    if (entry.title.text !== titleText) {
+        entry.title.text = titleText;
+    }
+    if (!sameSchema) {
+        entry.gridContainer?.destroy();
+        entry.cellActors = [];
+        entry.gridLayout = new Clutter.GridLayout();
+        entry.gridLayout.set_column_spacing(0);
+        entry.gridLayout.set_row_spacing(0);
+        entry.gridLayout.set_column_homogeneous(false);
+        const grid = new St.Widget({
+            style_class: 'qc-table-grid',
+            layout_manager: entry.gridLayout,
+            x_expand: true,
+        });
+        entry.gridContainer = grid;
+        if (wide) {
+            entry.gridContainer = new St.ScrollView({
+                style_class: 'qc-table-scroll',
+                hscrollbar_policy: St.PolicyType.AUTOMATIC,
+                vscrollbar_policy: St.PolicyType.NEVER,
+                overlay_scrollbars: true,
+                enable_mouse_scrolling: false,
+                x_expand: true,
+            });
+            const viewport = new St.BoxLayout({orientation: V, x_expand: true});
+            viewport.add_child(grid);
+            entry.gridContainer.set_child(viewport);
+        }
+        entry.actor.add_child(entry.gridContainer);
+    }
+
+    while (entry.cellActors.length > block.rows.length + 1) {
+        for (const actor of entry.cellActors.pop()) actor.destroy();
+    }
+    const updateRow = (cells, oldCells, row) => {
+        if (cells === oldCells) return;
+        const actors = entry.cellActors[row] ?? [];
+        const rowClass = row === 0 ? 'qc-table-header-cell'
+            : (row % 2 === 0 ? 'qc-table-row-even' : 'qc-table-row-odd');
+        for (let col = 0; col < count; col++) {
+            let label = actors[col];
+            if (!label) {
+                const align = block.alignments[col];
+                label = createWrapLabel('', `qc-table-cell ${rowClass} qc-align-${align}${wide ? ' qc-table-cell-wide' : ''}`);
+                label.clutter_text.line_alignment = {
+                    left: Pango.Alignment.LEFT,
+                    center: Pango.Alignment.CENTER,
+                    right: Pango.Alignment.RIGHT,
+                }[align];
+                entry.gridLayout.attach(label, col, row, 1, 1);
+                actors[col] = label;
+            }
+            const {raw, pango} = cells[col];
+            if (!oldCells || raw !== oldCells[col].raw || pango !== oldCells[col].pango) {
+                applyLabelMarkup(label, pango, raw, true);
+            }
+        }
+        entry.cellActors[row] = actors;
+    };
+    updateRow(block.headers, sameSchema ? previous.headers : null, 0);
+    let firstChangedRow = 0;
+    if (sameSchema && previous.headers === block.headers && previous.rows.length >= 2) {
+        const lastImmutable = previous.rows.length - 2;
+        if (previous.rows[lastImmutable] === block.rows[lastImmutable]) firstChangedRow = lastImmutable + 1;
+    }
+    for (let row = firstChangedRow; row < block.rows.length; row++) {
+        updateRow(block.rows[row], sameSchema ? previous.rows[row] : null, row + 1);
+    }
+}
+
+function createTableEntry(block, onCreateCopyButton, readSource) {
+    const actor = new St.BoxLayout({orientation: V, style_class: 'qc-table-card', x_expand: true});
+    const header = new St.BoxLayout({orientation: H, style_class: 'qc-table-header'});
+    const title = new St.Label({
+        style_class: 'qc-table-title',
+        x_expand: true,
+        y_align: Clutter.ActorAlign.CENTER,
+    });
+    const entry = {type: 'table', actor, title};
+    header.add_child(title);
+    header.add_child(onCreateCopyButton(() => readSource(entry, entry.rawText), '复制表格', '复制 Markdown 表格'));
+    actor.add_child(header);
+    updateTableGrid(entry, block);
+    return rememberBlock(entry, block);
+}
+
+function createBlockEntry(block, onCreateCopyButton, codeExpanded, readSource) {
+    if (block.type === 'table') return createTableEntry(block, onCreateCopyButton, readSource);
     if (block.type === 'code') {
         const codeCard = new St.BoxLayout({
             orientation: V,
@@ -88,9 +222,7 @@ function createBlockEntry(block, onCreateCopyButton, codeExpanded = false) {
 
         const entry = {
             type: 'code',
-            signature: blockSignature(block),
-            // Exact full raw code is ALWAYS preserved for copying, never truncated!
-            codeValue: block.code || '',
+            get codeValue() { return readSource(this, this.contentRef); },
             actor: codeCard,
             langLabel,
             textLabel: null,
@@ -101,43 +233,52 @@ function createBlockEntry(block, onCreateCopyButton, codeExpanded = false) {
         codeCard.add_child(codeHeader);
 
         const codeBody = createWrapLabel(formatCodeForDisplay(block.code, codeExpanded), 'qc-code-text', true);
+        // St does not apply CSS line-height to Clutter.Text.
+        const attributes = new Pango.AttrList();
+        attributes.insert(Pango.attr_line_height_new(1.45));
+        codeBody.clutter_text.set_attributes(attributes);
         codeCard.add_child(codeBody);
         entry.textLabel = codeBody;
-        return entry;
+        entry.codeExpanded = codeExpanded;
+        return rememberBlock(entry, block);
     }
 
     const lbl = createWrapLabel('', 'qc-message-text', true);
-    setLabelMarkupSafe(lbl, block.pango, block.raw);
-    return {
+    applyLabelMarkup(lbl, block.pango, block.raw, true);
+    return rememberBlock({
         type: 'text',
-        signature: blockSignature(block),
         actor: lbl,
         textLabel: lbl,
-    };
+    }, block);
 }
 
 function updateBlockEntryInPlace(entry, block, codeExpanded = false) {
-    entry.signature = blockSignature(block);
+    if (matchesBlock(entry, block) && (block.type !== 'code' || entry.codeExpanded === codeExpanded)) return;
+    if (block.type === 'table') {
+        updateTableGrid(entry, block);
+        rememberBlock(entry, block);
+        return;
+    }
+    rememberBlock(entry, block);
     if (block.type === 'code') {
-        // Preserve full unmodified source code for copy button!
-        entry.codeValue = block.code || '';
         const nextLang = block.lang || 'code';
         if (entry.langLabel.text !== nextLang) {
             entry.langLabel.text = nextLang;
         }
+        entry.codeExpanded = codeExpanded;
         const nextCodeDisplay = formatCodeForDisplay(block.code, codeExpanded);
         if (entry.textLabel.text !== nextCodeDisplay) {
             entry.textLabel.text = nextCodeDisplay;
         }
     } else {
-        setLabelMarkupSafe(entry.textLabel, block.pango, block.raw);
+        applyLabelMarkup(entry.textLabel, block.pango, block.raw, true);
     }
 }
 
 /**
  * True Incremental Streaming Markdown & Plaintext card body renderer (Stage D1):
  * - Uses per-card `StreamingMarkdownParser` so streaming deltas parse ONLY new characters/lines,
- *   never re-parsing earlier confirmed blocks or re-scanning frozen block signatures!
+ *   never re-parsing earlier confirmed blocks or re-scanning frozen blocks!
  * - Re-parses cleanly on `text_replace` (`parsed.replaced === true`) and finalizes deferred markup on `isFinal`.
  * - Preserves copyable text (`selectable = true`) and unmodified `entry.codeValue` on code copy buttons.
  */
@@ -157,6 +298,7 @@ export function renderCardBodyIncremental(card, {
             plainLabel: null,
             frozenEntries: [],
             tailEntry: null,
+            prevConfirmedCount: 0,
             streamParser: new StreamingMarkdownParser(),
         };
     }
@@ -170,9 +312,12 @@ export function renderCardBodyIncremental(card, {
         st.mode = newMode;
         st.placeholderLabel = null;
         st.plainLabel = null;
+        st.noticeLabel = null;
         st.frozenEntries = [];
         st.tailEntry = null;
+        st.prevConfirmedCount = 0;
         st.streamParser.reset();
+        st.parsedPreview = null;
     };
 
     // 1. Empty / Placeholder state
@@ -187,21 +332,38 @@ export function renderCardBodyIncremental(card, {
         return;
     }
 
-    const cappedDisplay = formatDisplayBufferWithCap(rawText, {
-        maxDisplayBytes: UI_BUFFER_CAPS.maxCardStreamingBytes,
-        expanded: Boolean(card.uiBodyExpanded),
-    });
-    const textForRender = cappedDisplay.displayText;
+    const cappedDisplay = updateDisplayPreview(st.previewBytes ??= {}, rawText,
+        UI_BUFFER_CAPS.maxCardStreamingBytes, Boolean(card.uiBodyExpanded));
+    const {sourcePreview: source, notice} = cappedDisplay;
+    const updateNotice = () => {
+        if (notice && !st.noticeLabel) {
+            st.noticeLabel = createWrapLabel(notice, 'qc-message-text');
+            bodyBox.add_child(st.noticeLabel);
+        } else if (notice && st.noticeLabel.text !== notice) {
+            st.noticeLabel.text = notice;
+        } else if (!notice && st.noticeLabel) {
+            st.noticeLabel.destroy();
+            st.noticeLabel = null;
+        }
+    };
+    const renderPlainDisplay = () => {
+        if (st.mode !== 'plain' || !st.plainLabel || st.plainSource !== source) {
+            const display = source.toWellFormed().replace(/\0/g, '\uFFFD');
+            if (st.mode !== 'plain' || !st.plainLabel) {
+                resetBody('plain');
+                st.plainLabel = createWrapLabel(display, 'qc-message-text', true);
+                bodyBox.add_child(st.plainLabel);
+            } else if (st.plainLabel.text !== display) {
+                st.plainLabel.text = display;
+            }
+            st.plainSource = source;
+        }
+        updateNotice();
+    };
 
     // 2. Plaintext mode (user messages or Markdown disabled)
     if (role === 'user' || !markdownEnabled) {
-        if (st.mode !== 'plain' || !st.plainLabel) {
-            resetBody('plain');
-            st.plainLabel = createWrapLabel(textForRender, 'qc-message-text', true);
-            bodyBox.add_child(st.plainLabel);
-        } else if (st.plainLabel.text !== textForRender) {
-            st.plainLabel.text = textForRender;
-        }
+        renderPlainDisplay();
         return;
     }
 
@@ -210,31 +372,60 @@ export function renderCardBodyIncremental(card, {
         resetBody('markdown');
     }
 
-    const parsed = st.streamParser.update(textForRender, {finalize: Boolean(isFinal)});
+    const finalize = Boolean(isFinal);
+    const samePreview = st.parsedPreview && st.parsedSource === source && st.parsedFinal === finalize;
+    const parsed = samePreview ? st.parsedPreview : st.streamParser.update(source, {finalize});
+    st.parsedPreview = parsed;
+    st.parsedSource = source;
+    st.parsedFinal = finalize;
     const blocks = parsed.blocks;
 
     if (!blocks.length) {
-        if (st.mode !== 'plain' || !st.plainLabel) {
-            resetBody('plain');
-            st.plainLabel = createWrapLabel(textForRender, 'qc-message-text', true);
-            bodyBox.add_child(st.plainLabel);
-        } else if (st.plainLabel.text !== textForRender) {
-            st.plainLabel.text = textForRender;
-        }
+        renderPlainDisplay();
+        return;
+    }
+
+    st.displayTruncated = cappedDisplay.isTruncatedForUi;
+    if (samePreview && st.codeExpanded === Boolean(card.uiBodyExpanded)) {
+        updateNotice();
         return;
     }
 
     const completedCount = Math.max(0, blocks.length - 1);
     const tailBlock = blocks[blocks.length - 1];
     const codeExpanded = Boolean(card.uiBodyExpanded);
+    if (!notice && st.noticeLabel) {
+        st.noticeLabel.destroy();
+        st.noticeLabel = null;
+    }
+    const addEntryActor = actor => {
+        if (st.noticeLabel && typeof bodyBox.insert_child_below === 'function') {
+            bodyBox.insert_child_below(actor, st.noticeLabel);
+        } else {
+            bodyBox.add_child(actor);
+        }
+    };
+    const readSource = (entry, preview) => {
+        if (!st.displayTruncated) return preview;
+        // The preview parser sees only source text, so the footer cannot
+        // terminate a block or change its index.
+        const source = parseMarkdownBlocks(card.text)[entry.blockIndex];
+        if (source?.type !== entry.type) return preview;
+        return entry.type === 'code' ? source.code : source.raw;
+    };
+    const createEntry = (block, index) => {
+        const entry = createBlockEntry(block, onCreateCodeCopyButton, codeExpanded, readSource);
+        entry.blockIndex = index;
+        return entry;
+    };
 
     // Only check earlier frozen blocks if `text_replace` happened OR if a transient unconfirmed fence line shifted!
-    // During normal streaming, `0 .. parsed.confirmedCount - 1` are skipped in O(1)!
+    // During normal streaming, `0 .. st.prevConfirmedCount - 1` are skipped in O(1)!
     let divergeIdx = -1;
-    const checkStartIdx = parsed.replaced ? 0 : Math.min(st.frozenEntries.length, parsed.confirmedCount);
+    const checkStartIdx = parsed.replaced ? 0 : Math.min(st.frozenEntries.length, st.prevConfirmedCount || 0);
     const minCheck = Math.min(st.frozenEntries.length, completedCount);
     for (let i = checkStartIdx; i < minCheck; i++) {
-        if (st.frozenEntries[i].signature !== blockSignature(blocks[i])) {
+        if (!matchesBlock(st.frozenEntries[i], blocks[i])) {
             divergeIdx = i;
             break;
         }
@@ -254,21 +445,30 @@ export function renderCardBodyIncremental(card, {
         }
     }
 
+    if (st.codeExpanded !== codeExpanded) {
+        for (let i = 0; i < st.frozenEntries.length; i++) {
+            const entry = st.frozenEntries[i];
+            if (entry.type === 'code') updateBlockEntryInPlace(entry, blocks[i], codeExpanded);
+        }
+        st.codeExpanded = codeExpanded;
+    }
+
     // Materialize newly completed blocks (`st.frozenEntries.length .. completedCount - 1`)
     while (st.frozenEntries.length < completedCount) {
         const idx = st.frozenEntries.length;
         const targetBlock = blocks[idx];
 
         if (st.tailEntry && st.tailEntry.type === targetBlock.type) {
+            st.tailEntry.blockIndex = idx;
             updateBlockEntryInPlace(st.tailEntry, targetBlock, codeExpanded);
             st.frozenEntries.push(st.tailEntry);
             st.tailEntry = null;
         } else {
-            const entry = createBlockEntry(targetBlock, onCreateCodeCopyButton, codeExpanded);
+            const entry = createEntry(targetBlock, idx);
             if (st.tailEntry?.actor && st.tailEntry.actor.get_parent() === bodyBox) {
                 bodyBox.insert_child_below(entry.actor, st.tailEntry.actor);
             } else {
-                bodyBox.add_child(entry.actor);
+                addEntryActor(entry.actor);
             }
             st.frozenEntries.push(entry);
         }
@@ -276,15 +476,16 @@ export function renderCardBodyIncremental(card, {
 
     // Update or create the single active mutable tail block
     if (st.tailEntry && st.tailEntry.type === tailBlock.type) {
-        const nextSig = blockSignature(tailBlock);
-        if (st.tailEntry.signature !== nextSig) {
-            updateBlockEntryInPlace(st.tailEntry, tailBlock, codeExpanded);
-        }
+        st.tailEntry.blockIndex = completedCount;
+        updateBlockEntryInPlace(st.tailEntry, tailBlock, codeExpanded);
     } else {
         if (st.tailEntry) {
             try { bodyBox.remove_child(st.tailEntry.actor); st.tailEntry.actor.destroy(); } catch (_) {}
         }
-        st.tailEntry = createBlockEntry(tailBlock, onCreateCodeCopyButton, codeExpanded);
-        bodyBox.add_child(st.tailEntry.actor);
+        st.tailEntry = createEntry(tailBlock, completedCount);
+        addEntryActor(st.tailEntry.actor);
     }
+    st.prevConfirmedCount = parsed.confirmedCount;
+
+    updateNotice();
 }

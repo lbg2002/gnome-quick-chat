@@ -3,7 +3,6 @@ import Pango from 'gi://Pango';
 import St from 'gi://St';
 import {
     applyQuestionKeyboardShortcut,
-    computePermissionScope,
 } from '../protocol.js';
 import {
     UI_BUFFER_CAPS,
@@ -11,6 +10,8 @@ import {
     formatDisplayBufferWithCap,
     formatToolApprovalInspectorDetails,
     partitionToolDotsForLayout,
+    getToolTraceIndex,
+    findOrCreateToolTraceNode,
 } from '../core/renderScheduler.js';
 
 export const V = Clutter.Orientation.VERTICAL;
@@ -52,11 +53,13 @@ export class TracePanelController {
     constructor({
         copyWithFeedback,
         getApprovalSlot = null,
+        onApprovalSlotChanged = null,
         onSubmitToolDecision,
         onSubmitQuestionDecision,
     }) {
         this._copyWithFeedback = copyWithFeedback;
         this._getApprovalSlot = getApprovalSlot;
+        this._onApprovalSlotChanged = onApprovalSlotChanged;
         this._onSubmitToolDecision = onSubmitToolDecision;
         this._onSubmitQuestionDecision = onSubmitQuestionDecision;
     }
@@ -68,11 +71,7 @@ export class TracePanelController {
     }
 
     hasPendingApprovalNodes(card) {
-        return Boolean(
-            card?.toolNodes?.some(
-                n => n.status === 'pending_approval' || n.status === 'sending_approval'
-            )
-        );
+        return Boolean(getToolTraceIndex(card)?.pending.size);
     }
 
     ensureCardTraceHeader(card) {
@@ -179,7 +178,7 @@ export class TracePanelController {
                 this._copyWithFeedback(drawerCopyBtn, () => card.thinking || '', '复制详情');
                 return;
             }
-            const sel = (card.toolNodes || []).find(n => n.id === card.selectedNodeId);
+            const sel = getToolTraceIndex(card)?.byId.get(card.selectedNodeId);
             if (!sel) return;
             const fullDetail = [
                 sel.fullCommand || sel.displayPath || sel.summary || sel.toolName,
@@ -206,7 +205,7 @@ export class TracePanelController {
                 this.updateCardActivity(card);
                 return;
             }
-            const sel = (card.toolNodes || []).find(n => n.id === card.selectedNodeId);
+            const sel = getToolTraceIndex(card)?.byId.get(card.selectedNodeId);
             if (sel) {
                 sel.detailsExpanded = !sel.detailsExpanded;
                 this.updateCardActivity(card);
@@ -307,6 +306,14 @@ export class TracePanelController {
         return detailDrawer;
     }
 
+    _syncToolDotVisibilityAndStyle(card, node, foldLayout) {
+        if (node.dotBtn) {
+            const shouldShow = foldLayout.visibleIds.has(node.id);
+            if (node.dotBtn.visible !== shouldShow) node.dotBtn.visible = shouldShow;
+        }
+        this._syncToolNodeDotStyle(card, node);
+    }
+
     _syncToolNodeDotStyle(card, node) {
         const btn = node?.dotBtn;
         if (!btn) return;
@@ -331,9 +338,9 @@ export class TracePanelController {
 
     updateTraceHint(card) {
         if (!card?.traceHintLabel) return;
+        const trace = getToolTraceIndex(card);
+        const toolCount = card.toolNodes?.length || 0;
         const hasThinking = Boolean(card.thinking && card.thinking.trim());
-        const tools = card.toolNodes || [];
-
         const targetId = card.hoveredNodeId || card.selectedNodeId;
         if (targetId === 'thinking') {
             const next = card.selectedNodeId === 'thinking'
@@ -343,7 +350,7 @@ export class TracePanelController {
             return;
         }
         if (targetId) {
-            const node = tools.find(n => n.id === targetId);
+            const node = trace?.byId.get(targetId);
             if (node) {
                 const brief = this.formatShortHint(node.summary, 28);
                 const next = node.isQuestion
@@ -354,7 +361,7 @@ export class TracePanelController {
             }
         }
 
-        const pendingNode = tools.find(n => n.status === 'pending_approval' || n.status === 'sending_approval');
+        const pendingNode = trace?.pending.values().next().value;
         if (pendingNode) {
             let next = '';
             if (pendingNode.isQuestion) {
@@ -370,7 +377,10 @@ export class TracePanelController {
             if (card.traceHintLabel.text !== next) card.traceHintLabel.text = next;
             return;
         }
-        const runningNode = tools.find(n => n.status === 'running');
+        let runningNode = null;
+        if (trace?.running) {
+            for (const n of trace.running) runningNode = n;
+        }
         if (runningNode) {
             const next = runningNode.isQuestion
                 ? '正在提交回答并继续…'
@@ -381,7 +391,7 @@ export class TracePanelController {
 
         const segs = [];
         if (hasThinking) segs.push('思考');
-        if (tools.length > 0) segs.push(`${tools.length} 项工具`);
+        if (toolCount > 0) segs.push(`${toolCount} 项工具`);
         const next = segs.length ? `${segs.join(' · ')}（点击小圆查看）` : '';
         if (card.traceHintLabel.text !== next) card.traceHintLabel.text = next;
     }
@@ -416,13 +426,7 @@ export class TracePanelController {
             });
             if (w.customEntry) {
                 w.customEntry.reactive = interactive;
-                if (w.multiSelect) {
-                    w.customEntry.hint_text = '补充其他自定义项（可选，回车提交）…';
-                } else if (draft.selectedLabels.length > 0) {
-                    w.customEntry.hint_text = '已选上方选项，可在此补充备注（可选，回车提交）…';
-                } else {
-                    w.customEntry.hint_text = '或直接在此输入自定义回答（回车提交）…';
-                }
+                this._syncQuestionEntryHint(w.customEntry, w.multiSelect, draft);
             }
         }
 
@@ -430,15 +434,26 @@ export class TracePanelController {
         if (card.skipAnswerBtn) card.skipAnswerBtn.reactive = interactive;
         if (card.cancelQuestionBtn) card.cancelQuestionBtn.reactive = interactive;
 
+        this._syncQuestionWarning(card, node);
+    }
+
+    _syncQuestionEntryHint(entry, multiSelect, draft) {
+        let hint = '或直接在此输入自定义回答（回车提交）…';
+        if (multiSelect) {
+            hint = '补充其他自定义项（可选，回车提交）…';
+        } else if (draft.selectedLabels.length > 0) {
+            hint = '已选上方选项，可在此补充备注（可选，回车提交）…';
+        }
+        if (entry.hint_text !== hint) entry.hint_text = hint;
+    }
+
+    _syncQuestionWarning(card, node) {
         const warnLines = [];
         if (node.deliveryError) warnLines.push(`⚠️ ${node.deliveryError}`);
         if (node.validationHint) warnLines.push(`💡 ${node.validationHint}`);
-        if (warnLines.length > 0) {
-            card.drawerBody.text = warnLines.join('\n');
-            card.drawerBody.visible = true;
-        } else {
-            card.drawerBody.visible = false;
-        }
+        const warning = warnLines.join('\n');
+        if (warning && card.drawerBody.text !== warning) card.drawerBody.text = warning;
+        if (card.drawerBody.visible !== Boolean(warning)) card.drawerBody.visible = Boolean(warning);
     }
 
     _ensureQuestionFormRendered(card, node) {
@@ -600,7 +615,8 @@ export class TracePanelController {
                 if (node.validationHint && draft.customText.trim()) {
                     node.validationHint = '';
                 }
-                this.syncQuestionFormState(card, node);
+                this._syncQuestionEntryHint(customEntry, q.multiSelect, draft);
+                this._syncQuestionWarning(card, node);
             });
             ct.connect('activate', () => {
                 if (node.status === 'pending_approval') {
@@ -621,11 +637,22 @@ export class TracePanelController {
         this.syncQuestionFormState(card, node);
     }
 
+    _setDrawerVisible(card, visible) {
+        const drawer = card.detailDrawer;
+        if (drawer.visible === visible) return;
+        drawer.visible = visible;
+        const parent = drawer.get_parent();
+        if (parent && parent !== card.traceBox) {
+            this._onApprovalSlotChanged?.();
+        }
+    }
+
     updateCardActivity(card) {
         if (!card || card.role !== 'assistant') return;
         const hasThinking = Boolean(card.thinking && card.thinking.trim());
         const tools = card.toolNodes || [];
         if (!hasThinking && tools.length === 0) {
+            if (card.detailDrawer) this._setDrawerVisible(card, false);
             if (card.traceBox) card.traceBox.visible = false;
             return;
         }
@@ -634,10 +661,11 @@ export class TracePanelController {
         if (!card.traceBox) return;
         card.traceBox.visible = true;
 
-        const pending = tools.filter(node => node.status === 'pending_approval' || node.status === 'sending_approval');
+        const trace = getToolTraceIndex(card);
+        const pending = trace.pending;
         const slot = this._getApprovalSlot?.(card);
-        if (slot && pending.length && !pending.some(node => node.id === card.selectedNodeId)) {
-            card.selectedNodeId = pending[0].id;
+        if (slot && pending.size && !pending.has(trace.byId.get(card.selectedNodeId))) {
+            card.selectedNodeId = pending.values().next().value.id;
         }
 
         if (card.thinkingDot) {
@@ -663,15 +691,8 @@ export class TracePanelController {
         const foldLayout = partitionToolDotsForLayout(tools, {
             expanded: Boolean(card.dotsExpanded),
             selectedNodeId: card.selectedNodeId,
+            trace,
         });
-        const needFullDotSweep = Boolean(
-            card.allToolDotsDirty ||
-            card._lastFoldCount !== foldLayout.foldedCount ||
-            card._lastIsFolded !== foldLayout.isFolded
-        );
-        card._lastFoldCount = foldLayout.foldedCount;
-        card._lastIsFolded = foldLayout.isFolded;
-
         if (card.foldedDotsBtn) {
             if (foldLayout.isFolded) {
                 const foldLbl = `+${foldLayout.foldedCount}`;
@@ -685,33 +706,36 @@ export class TracePanelController {
             }
         }
 
-        if (needFullDotSweep) {
-            for (const node of tools) {
-                if (node.dotBtn) {
-                    const shouldShow = foldLayout.visibleIds.has(node.id);
-                    if (node.dotBtn.visible !== shouldShow) node.dotBtn.visible = shouldShow;
-                }
-                this._syncToolNodeDotStyle(card, node);
+        const mounted = card.mountedToolDots ??= new Map();
+        for (const [id, node] of mounted) {
+            if (foldLayout.visibleIds.has(id)) continue;
+            node.dotBtn.destroy();
+            node.dotBtn = null;
+            mounted.delete(id);
+            if (card.hoveredNodeId === id) card.hoveredNodeId = null;
+        }
+        for (const [index, node] of foldLayout.visibleNodes.entries()) {
+            if (!node.dotBtn) {
+                this._mountToolDot(card, node, index);
+                mounted.set(node.id, node);
+                card.dirtyToolNodeIds.add(node.id);
             }
-        } else if (card.dirtyToolNodeIds.size > 0) {
-            for (const node of tools) {
-                if (card.dirtyToolNodeIds.has(node.id)) {
-                    if (node.dotBtn) {
-                        const shouldShow = foldLayout.visibleIds.has(node.id);
-                        if (node.dotBtn.visible !== shouldShow) node.dotBtn.visible = shouldShow;
-                    }
-                    this._syncToolNodeDotStyle(card, node);
-                }
+            if (card.allToolDotsDirty || card.dirtyToolNodeIds.has(node.id)) {
+                this._syncToolDotVisibilityAndStyle(card, node, foldLayout);
             }
         }
         card.dirtyToolNodeIds.clear();
         card.allToolDotsDirty = false;
 
-        const parent = slot && pending.length ? slot : card.traceBox;
-        if (slot && pending.length) this.ensureCardDetailDrawer(card);
-        if (card.detailDrawer && card.detailDrawer.get_parent() !== parent) {
-            card.detailDrawer.get_parent()?.remove_child(card.detailDrawer);
+        const parent = slot && pending.size ? slot : card.traceBox;
+        if (slot && pending.size) this.ensureCardDetailDrawer(card);
+        const previousParent = card.detailDrawer?.get_parent();
+        if (card.detailDrawer && previousParent !== parent) {
+            previousParent?.remove_child(card.detailDrawer);
             parent.add_child(card.detailDrawer);
+            if (parent === slot || (previousParent && previousParent !== card.traceBox)) {
+                this._onApprovalSlotChanged?.();
+            }
         }
         this.updateTraceHint(card);
 
@@ -719,7 +743,7 @@ export class TracePanelController {
         if (!selId) {
             if (card.detailDrawer) {
                 this._hideQuestionForm(card);
-                card.detailDrawer.visible = false;
+                this._setDrawerVisible(card, false);
             }
             return;
         }
@@ -731,10 +755,10 @@ export class TracePanelController {
             this._hideQuestionForm(card);
             if (!hasThinking) {
                 if (card.drawerExpandBtn) card.drawerExpandBtn.visible = false;
-                card.detailDrawer.visible = false;
+                this._setDrawerVisible(card, false);
                 return;
             }
-            card.detailDrawer.visible = true;
+            this._setDrawerVisible(card, true);
             card.detailDrawer.remove_style_class_name('qc-drawer-pending');
             card.drawerTitle.text = '💭 思考过程';
             card.drawerSummary.visible = false;
@@ -755,16 +779,19 @@ export class TracePanelController {
             return;
         }
 
-        const node = tools.find(n => n.id === selId);
+        const node = getToolTraceIndex(card)?.byId.get(selId);
         if (!node) {
             this._hideQuestionForm(card);
             if (card.drawerExpandBtn) card.drawerExpandBtn.visible = false;
-            card.detailDrawer.visible = false;
+            this._setDrawerVisible(card, false);
             return;
         }
 
-        card.detailDrawer.visible = true;
-        const isAwaiting = node.status === 'pending_approval' || node.status === 'sending_approval';
+        this._setDrawerVisible(card, true);
+        const isPendingAck = Boolean(trace?.pending.has(node));
+        const isSendingOrAck = node.status === 'sending_approval' ||
+            (isPendingAck && (node.approvalPhase === 'sending' || node.approvalPhase === 'awaiting_ack'));
+        const isAwaiting = isPendingAck || node.status === 'pending_approval' || node.status === 'sending_approval';
         if (isAwaiting) card.detailDrawer.add_style_class_name('qc-drawer-pending');
         else card.detailDrawer.remove_style_class_name('qc-drawer-pending');
 
@@ -773,11 +800,11 @@ export class TracePanelController {
         if (node.isQuestion && Array.isArray(node.questions) && node.questions.length > 0) {
             if (card.drawerExpandBtn) card.drawerExpandBtn.visible = false;
             let qTitle = '💬 交互式提问';
-            if (node.status === 'sending_approval') {
+            if (isSendingOrAck) {
                 qTitle = node.approvalPhase === 'awaiting_ack'
                     ? '⏳ 已发送回答，等待桥接确认…'
                     : '⏳ 正在提交您的回答…';
-            } else if (node.status === 'pending_approval') {
+            } else if (isAwaiting) {
                 qTitle = node.questions.length > 1
                     ? `💬 请回答以下问题（共 ${node.questions.length} 项）`
                     : '💬 请选择或输入您的回答';
@@ -824,11 +851,11 @@ export class TracePanelController {
         this._hideQuestionForm(card);
         const riskBadge = node.riskLabel ? ` · ${node.riskLabel}` : '';
         let statusTitle = `🔧 ${node.toolName}`;
-        if (node.status === 'sending_approval') {
+        if (isSendingOrAck) {
             statusTitle = node.approvalPhase === 'awaiting_ack'
                 ? `⏳ 已发送授权，等待桥接确认：${node.toolName}…`
                 : `⏳ 正在发送授权：${node.toolName}…`;
-        } else if (node.status === 'pending_approval') statusTitle = `🛡️ 请求授权：${node.operationLabel || node.toolName}${riskBadge}`;
+        } else if (isAwaiting) statusTitle = `🛡️ 请求授权：${node.operationLabel || node.toolName}${riskBadge}`;
         else if (node.status === 'running') {
             statusTitle = node.approvalState
                 ? `⏳ 已授权，正在执行：${node.toolName}`
@@ -859,7 +886,7 @@ export class TracePanelController {
 
         card.drawerActions.visible = isAwaiting;
         if (isAwaiting) {
-            const buttonsInteractive = node.status === 'pending_approval';
+            const buttonsInteractive = isAwaiting && !isSendingOrAck;
             card.allowBtn.reactive = buttonsInteractive;
             card.allowBtn.label = '✓ 仅本次允许';
             card.denyBtn.reactive = buttonsInteractive;
@@ -876,153 +903,34 @@ export class TracePanelController {
     }
 
     findOrCreateToolNode(card, info = {}) {
-        if (!card?.toolNodes) return null;
-        const {
-            requestId = '',
-            toolCallId = '',
-            toolName = '',
-            matchPendingWithoutToolCallId = false,
-        } = info;
-        let node = null;
+        return findOrCreateToolTraceNode(card, info);
+    }
 
-        if (requestId) {
-            node = card.toolNodes.find(n => n.requestId && n.requestId === requestId);
-        }
-        if (!node && toolCallId) {
-            node = card.toolNodes.find(n => n.toolCallId && n.toolCallId === toolCallId);
-        }
-        if (!node && matchPendingWithoutToolCallId && toolName && toolName !== '工具') {
-            for (let i = card.toolNodes.length - 1; i >= 0; i--) {
-                const cand = card.toolNodes[i];
-                if (
-                    cand.toolName === toolName &&
-                    (cand.status === 'pending_approval' || cand.status === 'sending_approval') &&
-                    !cand.toolCallId
-                ) {
-                    node = cand;
-                    break;
-                }
-            }
-        }
-
-        if (!node) {
-            this.ensureCardTraceHeader(card);
-            const index = card.toolNodes.length + 1;
-            const id = `tool_${index}_${Date.now()}`;
-            const defaultScope = computePermissionScope(toolName || '工具', info.summary || '');
-            node = {
-                id,
-                index,
-                requestId: requestId || '',
-                toolCallId: toolCallId || '',
-                toolName: toolName || '工具',
-                operationLabel: String(info.operationLabel || defaultScope.operationLabel || ''),
-                riskLevel: String(info.riskLevel || defaultScope.riskLevel || 'medium'),
-                riskLabel: String(info.riskLabel || defaultScope.riskLabel || ''),
-                riskWarnings: Array.isArray(info.riskWarnings)
-                    ? [...info.riskWarnings]
-                    : [...(defaultScope.riskWarnings || [])],
-                fullCommand: String(info.fullCommand || defaultScope.fullCommand || ''),
-                cwd: String(info.cwd || defaultScope.cwd || ''),
-                realCwd: String(info.realCwd || defaultScope.realCwd || ''),
-                displayPath: String(info.displayPath || defaultScope.displayPath || ''),
-                realPath: String(info.realPath || defaultScope.realPath || ''),
-                networkOrigin: String(info.networkOrigin || defaultScope.networkOrigin || ''),
-                targetMismatch: Boolean(info.targetMismatch || defaultScope.targetMismatch),
-                symlinkEscape: Boolean(info.symlinkEscape || defaultScope.symlinkEscape),
-                detailsExpanded: false,
-                summary: '',
-                reason: '',
-                detail: '',
-                duration: 0,
-                status: 'running',
-                approvalState: '',
-                scopeKey: info.scopeKey ?? defaultScope.scopeKey,
-                allowSessionRule: typeof info.allowSessionRule === 'boolean'
-                    ? info.allowSessionRule
-                    : defaultScope.allowSessionRule,
-                sessionRuleLabel: info.sessionRuleLabel || defaultScope.sessionRuleLabel,
-                isQuestion: Boolean(info.isQuestion),
-                questions: Array.isArray(info.questions) ? info.questions : [],
-                rawInput: info.rawInput && typeof info.rawInput === 'object' ? info.rawInput : null,
-                questionDrafts: null,
-                validationHint: '',
-                userAnswerSummary: '',
-                deliveryError: '',
-                dotBtn: null,
-                _lastStyleKey: '',
-            };
-
-            if (card.toolDotsBox) {
-                const dotBtn = new St.Button({
-                    style_class: 'qc-dot-circle qc-dot-tool-running',
-                    can_focus: true,
-                    reactive: true,
-                    track_hover: true,
-                    accessible_name: node.isQuestion ? '交互式提问' : `工具 ${node.toolName}`,
-                    y_align: Clutter.ActorAlign.CENTER,
-                });
-                dotBtn.connect('clicked', () => {
-                    card.selectedNodeId = card.selectedNodeId === node.id ? null : node.id;
-                    this.updateCardActivity(card);
-                });
-                dotBtn.connect('notify::hover', () => {
-                    card.hoveredNodeId = dotBtn.hover
-                        ? node.id
-                        : (card.hoveredNodeId === node.id ? null : card.hoveredNodeId);
-                    this.updateTraceHint(card);
-                });
-                node.dotBtn = dotBtn;
-                node._lastStyleKey = 'qc-dot-tool-running|nosel';
-                card.toolDotsBox.add_child(dotBtn);
-            }
-
-            card.toolNodes.push(node);
-            if (card.toolNodes.length > 10) {
-                card.allToolDotsDirty = true;
-            }
+    _mountToolDot(card, node, index) {
+        const dotBtn = new St.Button({
+            style_class: 'qc-dot-circle qc-dot-tool-running',
+            can_focus: true,
+            reactive: true,
+            track_hover: true,
+            accessible_name: node.isQuestion ? '交互式提问' : `工具 ${node.toolName}`,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        dotBtn.connect('clicked', () => {
+            card.selectedNodeId = card.selectedNodeId === node.id ? null : node.id;
+            this.updateCardActivity(card);
+        });
+        dotBtn.connect('notify::hover', () => {
+            card.hoveredNodeId = dotBtn.hover
+                ? node.id
+                : (card.hoveredNodeId === node.id ? null : card.hoveredNodeId);
+            this.updateTraceHint(card);
+        });
+        node.dotBtn = dotBtn;
+        node._lastStyleKey = '';
+        if (typeof card.toolDotsBox.insert_child_at_index === 'function') {
+            card.toolDotsBox.insert_child_at_index(dotBtn, index);
         } else {
-            if (requestId && !node.requestId) node.requestId = requestId;
-            if (toolCallId && !node.toolCallId) node.toolCallId = toolCallId;
-            if (toolName && toolName !== '工具' && (!node.toolName || node.toolName === '工具')) {
-                node.toolName = toolName;
-            }
+            card.toolDotsBox.add_child(dotBtn);
         }
-
-        if (info.operationLabel) node.operationLabel = String(info.operationLabel);
-        if (info.riskLevel) node.riskLevel = String(info.riskLevel);
-        if (info.riskLabel) node.riskLabel = String(info.riskLabel);
-        if (Array.isArray(info.riskWarnings) && info.riskWarnings.length > 0) {
-            node.riskWarnings = [...info.riskWarnings];
-        }
-        if (info.fullCommand) node.fullCommand = String(info.fullCommand);
-        if (info.cwd) node.cwd = String(info.cwd);
-        if (info.realCwd) node.realCwd = String(info.realCwd);
-        if (info.displayPath) node.displayPath = String(info.displayPath);
-        if (info.realPath) node.realPath = String(info.realPath);
-        if (info.networkOrigin) node.networkOrigin = String(info.networkOrigin);
-        if (info.targetMismatch) node.targetMismatch = true;
-        if (info.symlinkEscape) node.symlinkEscape = true;
-
-        if (info.isQuestion) {
-            node.isQuestion = true;
-            node.allowSessionRule = false;
-            node.scopeKey = '';
-            node.sessionRuleLabel = '';
-            if (Array.isArray(info.questions) && info.questions.length > 0) node.questions = info.questions;
-            if (info.rawInput && typeof info.rawInput === 'object') node.rawInput = info.rawInput;
-            if (info.summary) node.summary = info.summary;
-        } else if (info.summary && !node.summary) {
-            node.summary = info.summary;
-        }
-        if (info.reason && !node.reason) node.reason = info.reason;
-        if (info.detail) node.detail = info.detail;
-        if (!node.isQuestion && typeof info.scopeKey === 'string') node.scopeKey = info.scopeKey;
-        if (!node.isQuestion && typeof info.allowSessionRule === 'boolean') node.allowSessionRule = info.allowSessionRule;
-        if (!node.isQuestion && typeof info.sessionRuleLabel === 'string') node.sessionRuleLabel = info.sessionRuleLabel;
-        if (typeof info.duration === 'number' && info.duration > 0) node.duration = info.duration;
-
-        card.dirtyToolNodeIds?.add(node.id);
-        return node;
     }
 }

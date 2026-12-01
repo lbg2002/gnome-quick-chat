@@ -249,11 +249,25 @@ export function attachTurnWatchdog({
     initialPhase = 'stream_idle',
 }) {
     let phaseTimerId = 0;
+    let phaseDeadline = 0;
+    let scheduledWake = 0;
+    const monotonicMs = typeof GLib.get_monotonic_time === 'function'
+        ? () => GLib.get_monotonic_time() / 1000
+        : () => globalThis.performance?.now?.() ?? Date.now();
+    const MAX_PHASE_TIMEOUT_SEC = 86400;
+    const clampTimeoutSec = (value, fallback) => {
+        const n = Number(value);
+        if (!Number.isFinite(n) || n <= 0) return fallback;
+        return Math.min(MAX_PHASE_TIMEOUT_SEC, Math.max(1, n));
+    };
     let totalTimerId = 0;
-    let currentTimeoutSec = Math.max(1, Number(initialTimeoutSec) || 60);
+    let currentTimeoutSec = clampTimeoutSec(initialTimeoutSec, 60);
     let currentMessage = String(initialMessage || '请求响应超时');
     let currentPhaseName = String(initialPhase || 'stream_idle');
-    turn.totalTurnTimeoutSec = totalTurnTimeoutSec > 0 ? Number(totalTurnTimeoutSec) : 0;
+    const safeTotalTimeoutSec = Number.isFinite(Number(totalTurnTimeoutSec)) && Number(totalTurnTimeoutSec) > 0
+        ? Math.min(MAX_PHASE_TIMEOUT_SEC * 7, Math.ceil(Number(totalTurnTimeoutSec)))
+        : 0;
+    turn.totalTurnTimeoutSec = safeTotalTimeoutSec;
 
     const clearPhase = () => {
         if (phaseTimerId) {
@@ -295,20 +309,33 @@ export function attachTurnWatchdog({
         (turn.pendingApprovals && turn.pendingApprovals.size > 0)
     );
 
+    const armPhase = () => {
+        const remaining = Math.min(2_147_483_647, Math.max(1, Math.ceil(phaseDeadline - monotonicMs())));
+        scheduledWake = phaseDeadline;
+        const callback = () => {
+            phaseTimerId = 0;
+            if (turns.isCurrent(turn) && !isWaitingApproval()) {
+                if (monotonicMs() < phaseDeadline) armPhase();
+                else fireTimeout(currentMessage, currentPhaseName);
+            }
+            return GLib.SOURCE_REMOVE;
+        };
+        phaseTimerId = typeof GLib.timeout_add === 'function'
+            ? GLib.timeout_add(GLib.PRIORITY_DEFAULT, remaining, callback)
+            : GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, Math.ceil(remaining / 1000), callback);
+    };
+
     const reset = () => {
-        clearPhase();
-        if (!turns.isCurrent(turn)) return;
-        if (isWaitingApproval()) {
-            turn.watchdogPhase = 'approval_wait';
+        if (!turns.isCurrent(turn) || isWaitingApproval()) {
+            clearPhase();
+            if (isWaitingApproval()) turn.watchdogPhase = 'approval_wait';
             return;
         }
         turn.watchdogPhase = currentPhaseName;
         turn.activeTimeoutSec = currentTimeoutSec;
-        phaseTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, currentTimeoutSec, () => {
-            phaseTimerId = 0;
-            fireTimeout(currentMessage, currentPhaseName);
-            return GLib.SOURCE_REMOVE;
-        });
+        phaseDeadline = monotonicMs() + currentTimeoutSec * 1000;
+        if (phaseTimerId && phaseDeadline < scheduledWake) clearPhase();
+        if (!phaseTimerId) armPhase();
     };
 
     const pauseWatchdog = () => {
@@ -319,7 +346,7 @@ export function attachTurnWatchdog({
     };
 
     const setWatchdogPhase = (nextTimeoutSec, nextMessage, nextPhaseName = '') => {
-        currentTimeoutSec = Math.max(1, Number(nextTimeoutSec) || currentTimeoutSec);
+        currentTimeoutSec = clampTimeoutSec(nextTimeoutSec, currentTimeoutSec);
         if (nextMessage) currentMessage = String(nextMessage);
         if (nextPhaseName) currentPhaseName = String(nextPhaseName);
         if (!isWaitingApproval()) {
@@ -330,10 +357,10 @@ export function attachTurnWatchdog({
         }
     };
 
-    if (totalTurnTimeoutSec > 0) {
-        totalTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, totalTurnTimeoutSec, () => {
+    if (safeTotalTimeoutSec > 0) {
+        totalTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, safeTotalTimeoutSec, () => {
             totalTimerId = 0;
-            fireTimeout(`单轮任务总时长超出安全上限（${totalTurnTimeoutSec}s）`, 'total_turn');
+            fireTimeout(`单轮任务总时长超出安全上限（${safeTotalTimeoutSec}s）`, 'total_turn');
             return GLib.SOURCE_REMOVE;
         });
     }
@@ -798,6 +825,15 @@ export function spawnManagedCliTurn({
     };
 
     const applyCheckedStdoutResults = results => {
+        let segCfg = null;
+        const getSegCfg = () => (segCfg ??= getSessionContextConfig());
+        const bindRemoteSession = sessionId => {
+            if (sessionId === turn.boundRemoteSessionId && store?.remoteSessionId === sessionId) return;
+            turn.boundRemoteSessionId = sessionId;
+            store?.setRemoteSessionId(sessionId, backend, getSegCfg(), {markSynced: false});
+        };
+        let shouldResetWatchdog = false;
+        let needsToolPhaseSync = false;
         for (const checked of results) {
             if (checked.fatalError) {
                 abortTurnForFatalMonitorError();
@@ -830,10 +866,9 @@ export function spawnManagedCliTurn({
                 norm.type !== 'tool_execution_end' &&
                 norm.type !== 'tool_batch_end'
             ) {
-                turn.resetWatchdog?.();
+                shouldResetWatchdog = true;
             }
 
-            const segCfg = getSessionContextConfig();
             if (norm.type === 'bridge_ready') {
                 turns.emitForTurn(turn, norm);
             } else if (norm.type === 'permission_request') {
@@ -849,7 +884,7 @@ export function spawnManagedCliTurn({
                     } else {
                         turns.leaveApproval(turn, norm.requestId);
                     }
-                    syncCliToolTimeoutPhase();
+                    needsToolPhaseSync = true;
                 }
                 turns.emitForTurn(turn, norm);
             } else if (norm.type === 'permission_response_rejected') {
@@ -859,29 +894,27 @@ export function spawnManagedCliTurn({
                 turns.emitForTurn(turn, norm);
             } else if (norm.type === 'tool_execution_start') {
                 turns.recordToolStart?.(turn, norm);
-                syncCliToolTimeoutPhase();
+                needsToolPhaseSync = true;
                 turns.emitForTurn(turn, norm);
             } else if (norm.type === 'tool_execution_update') {
                 turns.recordToolUpdate?.(turn, norm);
-                syncCliToolTimeoutPhase();
+                needsToolPhaseSync = true;
                 turns.emitForTurn(turn, norm);
             } else if (norm.type === 'tool_execution_end') {
                 turns.recordToolEnd?.(turn, norm);
-                syncCliToolTimeoutPhase();
+                needsToolPhaseSync = true;
                 turns.emitForTurn(turn, norm);
             } else if (norm.type === 'tool_batch_end') {
                 turns.recordToolBatchEnd?.(turn, norm);
-                syncCliToolTimeoutPhase();
+                needsToolPhaseSync = true;
                 turns.emitForTurn(turn, norm);
             } else if (norm.type === 'session_bound' && norm.sessionId) {
-                turn.boundRemoteSessionId = norm.sessionId;
-                store?.setRemoteSessionId(norm.sessionId, backend, segCfg, {markSynced: false});
+                bindRemoteSession(norm.sessionId);
             } else if (norm.type === 'turn_completed') {
                 turn.sawDoneMarker = true;
             } else if (norm.type === 'turn_result') {
                 if (norm.sessionId) {
-                    turn.boundRemoteSessionId = norm.sessionId;
-                    store?.setRemoteSessionId(norm.sessionId, backend, segCfg, {markSynced: false});
+                    bindRemoteSession(norm.sessionId);
                 }
                 if (norm.isError) {
                     turn.error = norm.errorMessage || `${backend.toUpperCase()} 执行返回错误`;
@@ -899,8 +932,7 @@ export function spawnManagedCliTurn({
                 turns.replaceThinking(turn, norm.text, norm.segmentId || '');
             } else if (norm.type === 'message_update') {
                 if (norm.sessionId) {
-                    turn.boundRemoteSessionId = norm.sessionId;
-                    store?.setRemoteSessionId(norm.sessionId, backend, segCfg, {markSynced: false});
+                    bindRemoteSession(norm.sessionId);
                 }
                 const ev = norm.assistantMessageEvent;
                 if (ev?.type === 'text_delta') {
@@ -912,8 +944,7 @@ export function spawnManagedCliTurn({
                 }
             } else if (norm.type === 'message_end' && norm.message) {
                 if (norm.sessionId) {
-                    turn.boundRemoteSessionId = norm.sessionId;
-                    store?.setRemoteSessionId(norm.sessionId, backend, segCfg, {markSynced: false});
+                    bindRemoteSession(norm.sessionId);
                 }
                 if (typeof norm.message.content === 'string' && norm.message.content) {
                     turns.replaceText(turn, norm.message.content, norm.segmentId || norm.message.id || '');
@@ -923,14 +954,18 @@ export function spawnManagedCliTurn({
                 }
             } else {
                 if (norm.sessionId) {
-                    turn.boundRemoteSessionId = norm.sessionId;
-                    store?.setRemoteSessionId(norm.sessionId, backend, segCfg, {markSynced: false});
+                    bindRemoteSession(norm.sessionId);
                 }
                 if (norm.type === 'message_start' && norm.modelId) {
                     turn.reportedModelId = turn.modelId = norm.modelId;
                 }
                 turns.emitForTurn(turn, norm);
             }
+        }
+        if (needsToolPhaseSync) {
+            syncCliToolTimeoutPhase();
+        } else if (shouldResetWatchdog && turn.state !== 'awaiting_approval' && !turn.pendingApprovals?.size) {
+            turn.resetWatchdog?.();
         }
         return true;
     };

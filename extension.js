@@ -53,7 +53,10 @@ import {
 } from './core/paths.js';
 import {
     appendBoundedInMemoryText,
+    appendCardText,
     applyToolTraceEventToCard,
+    getToolTraceIndex,
+    setToolTraceStatus,
     resolveAssistantDisplayModel,
 } from './core/renderScheduler.js';
 import {
@@ -71,7 +74,7 @@ import {
     listStoredSessionsAsync,
     validateSessionId,
 } from './core/sessionStore.js';
-import {ChatPanelView} from './ui/chatPanel.js';
+import {ChatPanelView, usesLightTheme} from './ui/chatPanel.js';
 import {CapsuleView} from './ui/capsuleView.js';
 import {DateMenuIntegration} from './ui/dateMenuIntegration.js';
 import {MessageCardFactory} from './ui/messageCard.js';
@@ -153,6 +156,7 @@ export default class QuickChat extends Extension {
                 copyWithFeedback: (btn, getTextFn, defaultLabel) =>
                     this._cardFactory?.copyWithFeedback(btn, getTextFn, defaultLabel),
                 getApprovalSlot: card => card === this._live ? this._panel?.approvalSlot : null,
+                onApprovalSlotChanged: () => this._panel?.syncApprovalScrollVisibility(),
                 onSubmitToolDecision: (card, decision, alwaysAllow) =>
                     this._submitActiveToolDecision(card, decision, alwaysAllow),
                 onSubmitQuestionDecision: (card, action) =>
@@ -212,7 +216,7 @@ export default class QuickChat extends Extension {
                 getEffectiveBackend: () => this._getEffectiveBackend(),
                 getEffectiveMode: () => this._registry?.getBackendProfile(this._getEffectiveBackend()).mode || 'readonly',
                 getLiveCard: () => this._live,
-                isBusy: () => Boolean(this._chatController?.busy),
+                isBusy: () => this._isBusyOrMutating(),
                 scheduleTimeout: (ms, fn) => this._scheduleTimeout(ms, fn),
                 scheduleIdle: fn => this._scheduleIdle(fn),
                 clearTimer: id => this._clearTimer(id),
@@ -249,6 +253,9 @@ export default class QuickChat extends Extension {
 
             const wrapper = this._panel.build();
             wrapper.connect('destroy', () => this._onPanelDestroyed(lifeGen));
+            wrapper.connect('notify::visible', () => {
+                if (!wrapper.visible && this._lifecycleGeneration === lifeGen) this._hideChatWork();
+            });
             if (!this._dateIntegration.mount(wrapper, this._panel.tabs)) {
                 console.warn('[Quick Chat] Panel mount unavailable: ' + this._dateIntegration.lastMountError);
                 this.disable();
@@ -264,43 +271,8 @@ export default class QuickChat extends Extension {
 
             const hostMenu = this._dateIntegration.menu;
             if (hostMenu) {
-                this._menuSignal = hostMenu.connect('open-state-changed', (_, open) => {
-                    if (!this._isSessionUnlockedAndAlive(lifeGen)) return;
-                    if (open) {
-                        this._panel?.syncThemeStyle(this._interfaceSettings);
-                        if (this._tab === 'ai') {
-                            this._panel?.flushPendingBackgroundWork({isAiTabOpenAndVisible: true});
-                            if (this._chatController?.client) {
-                                const gen = this._chatController.clientGeneration;
-                                const curBaseUrl = this._getSettingString('openai-base-url', '').trim();
-                                loadOpenAIApiKey(this._settings, curBaseUrl).then(k => {
-                                    if (
-                                        this._isSessionUnlockedAndAlive(lifeGen) &&
-                                        this._chatController?.clientGeneration === gen
-                                    ) {
-                                        this._chatController.client?.updateApiKey?.(k);
-                                    }
-                                }).catch(() => {});
-                            }
-                            this._ensureClient();
-                            this._scheduleTimeout(40, () => {
-                                if (this._isSessionUnlockedAndAlive(lifeGen) && this._tab === 'ai') {
-                                    this._panel?.entry?.grab_key_focus();
-                                }
-                            });
-                        } else {
-                            this._updateAiTabBadge();
-                        }
-                    } else {
-                        if (this._modelPicker?.isOpen) {
-                            this._modelPicker.toggle(false);
-                        }
-                        if (this._panel?.isSessionMenuOpen) {
-                            this._panel.toggleSessionMenu(false);
-                        }
-                        this._panel?.closeSlashMenu();
-                    }
-                });
+                this._menuSignal = hostMenu.connect('open-state-changed', (_, open) =>
+                    this._onHostMenuOpenStateChanged(open, lifeGen));
             }
 
             this._sessionSignal = Main.sessionMode.connect('updated', () => this._onSessionModeUpdated(lifeGen));
@@ -315,23 +287,75 @@ export default class QuickChat extends Extension {
         }
     }
 
+    _onHostMenuOpenStateChanged(open, lifeGen) {
+        if (!this._enabled || this._lifecycleGeneration !== lifeGen) return;
+        if (!open) this._hideChatWork();
+        if (!this._isSessionUnlockedAndAlive(lifeGen)) return;
+        if (!open) {
+            if (this._modelPicker?.isOpen) this._modelPicker.toggle(false);
+            if (this._panel?.isSessionMenuOpen) this._panel.toggleSessionMenu(false);
+            this._panel?.closeSlashMenu();
+            this._updateAiTabBadge();
+            return;
+        }
+
+        this._panel?.syncStatusPulse?.();
+        this._panel?.syncThemeStyle(this._interfaceSettings);
+        const client = this._chatController?.client;
+        const baseUrl = this._getSettingString('openai-base-url', '').trim();
+        if (client?.backend === 'openai' && client.openAIBaseUrl === baseUrl) {
+            const gen = this._chatController.clientGeneration;
+            const refresh = {};
+            this._menuApiKeyRefresh = refresh;
+            loadOpenAIApiKey(this._settings, baseUrl).then(key => {
+                if (this._isSessionUnlockedAndAlive(lifeGen) &&
+                    this._menuApiKeyRefresh === refresh &&
+                    this._chatController?.clientGeneration === gen &&
+                    this._chatController?.client === client &&
+                    this._getSettingString('openai-base-url', '').trim() === baseUrl) {
+                    client.updateApiKey(key);
+                }
+            }).catch(() => {});
+        }
+        if (!this._isChatVisible()) {
+            this._updateAiTabBadge();
+            return;
+        }
+
+        this._panel?.flushPendingBackgroundWork({isAiTabOpenAndVisible: true});
+        this._ensureClient();
+        this._clearTimer(this._focusEntryTimer);
+        this._focusEntryTimer = this._scheduleTimeout(40, () => {
+            this._focusEntryTimer = 0;
+            if (this._isSessionUnlockedAndAlive(lifeGen) && this._isChatVisible()) {
+                this._panel?.entry?.grab_key_focus();
+            }
+        });
+    }
+
     _onPanelDestroyed(lifeGen) {
         if (!this._enabled || this._lifecycleGeneration !== lifeGen) return;
         // Shell may destroy its actor tree before dispatching pending sources
         // in the nested main loop used to finish shutdown.
         this._panelDestroyed = true;
+        this._panel?.releaseNonActorState?.();
         this._panel = null;
+        this._sessionMenuScan = null;
+        this._hideChatWork();
         this._live = null;
         this._sessionSwitchInFlight = false;
         this._cancelScheduledWork();
         this._chatController?.stopClient();
-        this._modelPicker?.dispose();
+        this._capsule?.dispose();
+        this._capsule = null;
+        this._modelPicker?.dispose({notify: false});
     }
 
     _onSessionModeUpdated(lifeGen) {
         if (!this._enabled || this._lifecycleGeneration !== lifeGen) return;
         // Never expose transcript, pending attachments, or approved session scopes across lock screen / greeter.
         if (Main.sessionMode.isLocked || Main.sessionMode.isGreeter) {
+            this._hideChatWork();
             this._capsule?.reset();
             this._dateIntegration?.menu?.close();
             this._sessionSwitchInFlight = false;
@@ -346,6 +370,7 @@ export default class QuickChat extends Extension {
             this._panel?.renderAttachments([], '');
             this._dateIntegration?.setChatVisible(false);
             this._panel?.wrapper?.hide();
+            this._panel?.cancelPendingWidthUpdates?.();
             this._live = null;
             this._chatController?.stopClient();
             this._setBusy(false);
@@ -389,7 +414,8 @@ export default class QuickChat extends Extension {
     }
 
     _animEnabled() {
-        return this._getSettingBool('enable-animations', true);
+        return this._getSettingBool('enable-animations', true) &&
+            (this._interfaceSettings?.get_boolean('enable-animations') ?? true);
     }
 
     _markdownEnabled() {
@@ -400,6 +426,7 @@ export default class QuickChat extends Extension {
         return Boolean(
             this._isSessionUnlockedAndAlive() &&
             this._dateIntegration?.menu?.isOpen &&
+            this._panel?.wrapper?.visible !== false &&
             this._tab === 'ai'
         );
     }
@@ -436,7 +463,7 @@ export default class QuickChat extends Extension {
     }
 
     _scheduleIdle(fn) {
-        if (!this._enabled || this._panelDestroyed || !this._timers) return 0;
+        if (!this._isSessionUnlockedAndAlive() || !this._timers) return 0;
         const lifeGen = this._lifecycleGeneration;
         const id = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
             this._timers?.delete(id);
@@ -485,7 +512,7 @@ export default class QuickChat extends Extension {
 
     _updateAiTabBadge() {
         this._panel?.updateAiTabBadge({
-            isAiTabOpenAndVisible: Boolean(this._tab === 'ai' && this._dateIntegration?.menu?.isOpen),
+            isAiTabOpenAndVisible: this._isChatVisible(),
         });
     }
 
@@ -539,8 +566,10 @@ export default class QuickChat extends Extension {
         this._capsule ??= new CapsuleView({
             onSubmit: text => this._sendCapsuleQuestion(text),
             onExpand: () => this._toggleQuickChatPanel(),
+            onAbort: () => this._abort(),
         });
         try {
+            this._capsule.setLightTheme(usesLightTheme(this._interfaceSettings));
             if (!this._capsule.visible) this._dateIntegration?.menu?.close();
             this._capsule.toggle();
         } catch (err) {
@@ -873,6 +902,7 @@ export default class QuickChat extends Extension {
     async _refreshAvailableBackendsAsync() {
         const lifeGen = this._lifecycleGeneration;
         if (!this._enabled) return;
+        const probeGen = this._backendProbeGen = (this._backendProbeGen ?? 0) + 1;
         const zcodePath = this._getSettingString('zcode-path', '');
         const codexPath = this._getSettingString('codex-path', '');
         const dshPath = this._getSettingString('dsh-path', '');
@@ -883,7 +913,7 @@ export default class QuickChat extends Extension {
                 detectBackendSelectionAsync({configuredBackend: 'codex', zcodePath, codexPath, dshPath, openaiBaseUrl}),
                 detectBackendSelectionAsync({configuredBackend: 'dsh', zcodePath, codexPath, dshPath, openaiBaseUrl}),
             ]);
-            if (!this._isSessionUnlockedAndAlive(lifeGen)) return;
+            if (probeGen !== this._backendProbeGen || !this._isSessionUnlockedAndAlive(lifeGen)) return;
             const nextSet = new Set();
             if (zSel?.available) nextSet.add('zcode');
             if (cSel?.available) nextSet.add('codex');
@@ -976,7 +1006,11 @@ export default class QuickChat extends Extension {
 
         watch('panel-width', () => this._applyPanelDimensions());
         watch('panel-height', () => this._applyPanelDimensions());
-        watch('render-markdown', () => this._panel?.rerenderAllMessages());
+        watch('enable-animations', () => this._panel?.syncStatusPulse?.());
+        watch('render-markdown', () => {
+            this._panel?.markPendingFullRerender();
+            this._panel?.flushPendingBackgroundWork({isAiTabOpenAndVisible: this._isChatVisible()});
+        });
         watch('toggle-shortcut', () => this._registerGlobalKeybindings());
         watch('clipboard-shortcut', () => this._registerGlobalKeybindings());
         watch('capsule-shortcut', () => this._registerGlobalKeybindings());
@@ -996,7 +1030,7 @@ export default class QuickChat extends Extension {
                 this._panel?.buildEmptyState();
             }
             if (this._panel?.isSlashMenuOpen) {
-                this._panel.refreshSlashMenuForText(this._panel.entry?.get_text() || '');
+                this._panel.refreshSlashMenuForText(this._panel.entry?.get_text() || '', {forceOpen: true});
             }
         });
         watch('enable-model-routing', () => {
@@ -1096,18 +1130,27 @@ export default class QuickChat extends Extension {
 
         try {
             this._interfaceSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'});
-            this._themeSig1 = this._interfaceSettings.connect('changed::color-scheme', () =>
-                this._panel?.syncThemeStyle(this._interfaceSettings)
-            );
-            this._themeSig2 = this._interfaceSettings.connect('changed::gtk-theme', () =>
-                this._panel?.syncThemeStyle(this._interfaceSettings)
-            );
+            const syncTheme = () => {
+                this._panel?.syncThemeStyle(this._interfaceSettings);
+                this._capsule?.setLightTheme(usesLightTheme(this._interfaceSettings));
+            };
+            this._themeSig1 = this._interfaceSettings.connect('changed::color-scheme', syncTheme);
+            this._themeSig2 = this._interfaceSettings.connect('changed::gtk-theme', syncTheme);
+            this._animationsSig = this._interfaceSettings.connect('changed::enable-animations',
+                () => this._panel?.syncStatusPulse?.());
         } catch (_) {}
+    }
+
+    _hideChatWork() {
+        this._clearTimer(this._focusEntryTimer);
+        this._focusEntryTimer = 0;
+        this._panel?.hideChatWork?.();
     }
 
     _showNotifications() {
         if (this._dateIntegration?.mountMode !== 'datemenu') return;
         this._tab = 'notifications';
+        this._hideChatWork();
         this._modelPicker?.toggle(false);
         this._panel?.toggleSessionMenu(false);
         this._panel?.closeSlashMenu();
@@ -1121,13 +1164,12 @@ export default class QuickChat extends Extension {
         this._tab = 'ai';
         this._dateIntegration?.setChatVisible(true);
         this._panel.selectTab('ai');
+        this._panel.syncStatusPulse?.();
 
-        this._panel.flushPendingBackgroundWork({
-            isAiTabOpenAndVisible: Boolean(this._dateIntegration?.menu?.isOpen),
-        });
+        this._panel.flushPendingBackgroundWork({isAiTabOpenAndVisible: this._isChatVisible()});
         if (connect) {
             this._ensureClient();
-            this._panel.entry?.grab_key_focus();
+            if (this._isChatVisible()) this._panel.entry?.grab_key_focus();
         }
     }
 
@@ -1147,7 +1189,6 @@ export default class QuickChat extends Extension {
             }
         };
         const openaiBaseUrl = this._getSettingString('openai-base-url', '').trim();
-        const apiKey = await loadOpenAIApiKey(this._settings, openaiBaseUrl);
         assertCurrent();
         const selection = await detectBackendSelectionAsync({
             configuredBackend: this._getSettingString('backend', 'auto'),
@@ -1158,6 +1199,8 @@ export default class QuickChat extends Extension {
         }, {cancellable});
         assertCurrent();
         const eff = selection?.effectiveBackend || 'unconfigured';
+        const apiKey = eff === 'openai' ? await loadOpenAIApiKey(this._settings, openaiBaseUrl) : '';
+        assertCurrent();
         const config = this._registry.buildRuntimeConfig(eff, {apiKey});
 
         const workspace = requireWorkspaceDirectory(config.workspace);
@@ -1334,6 +1377,7 @@ export default class QuickChat extends Extension {
         this._executePromptTurn({
             promptText: retryInfo.promptText,
             displayUserText: retryInfo.displayText || retryInfo.promptText,
+            hasAttachments: retryInfo.hasPreservedAttachments,
             rewindUserMessageId: retryInfo.userMessageId || '',
             reuseExistingUserCard: Boolean(retryInfo.userMessageId),
             userMessageId: retryInfo.userMessageId || '',
@@ -1390,6 +1434,10 @@ export default class QuickChat extends Extension {
     _onEntryKeyPress(event) {
         const symbol = event.get_key_symbol();
         const state = event.get_state();
+        const modifiers = Clutter.ModifierType;
+        const otherModifiers = modifiers.MOD1_MASK | modifiers.MOD4_MASK |
+            modifiers.SUPER_MASK | modifiers.META_MASK | modifiers.HYPER_MASK;
+        if (state & otherModifiers) return Clutter.EVENT_PROPAGATE;
         const shift = (state & Clutter.ModifierType.SHIFT_MASK) !== 0;
         const ctrl = (state & Clutter.ModifierType.CONTROL_MASK) !== 0;
 
@@ -1398,43 +1446,51 @@ export default class QuickChat extends Extension {
             return Clutter.EVENT_STOP;
         }
 
+        if (ctrl && !shift && symbol === Clutter.KEY_k && this._modelPicker) {
+            if (!this._isBusyOrMutating() || this._modelPicker?.isOpen) {
+                if (this._panel?.isSlashMenuOpen) this._panel.closeSlashMenu();
+                if (this._panel?.isSessionMenuOpen) this._panel.toggleSessionMenu(false);
+                this._modelPicker?.toggle();
+            }
+            return Clutter.EVENT_STOP;
+        }
+
+        if (symbol === Clutter.KEY_Escape && !shift && !ctrl && this._chatController?.busy) {
+            this._abort();
+            return Clutter.EVENT_STOP;
+        }
+
         if (this._panel?.isSlashMenuOpen) {
-            if (symbol === Clutter.KEY_Up) {
+            if (!ctrl && !shift && symbol === Clutter.KEY_Up) {
                 this._panel.moveSlashSelection(-1);
                 return Clutter.EVENT_STOP;
             }
-            if (symbol === Clutter.KEY_Down) {
+            if (!ctrl && !shift && symbol === Clutter.KEY_Down) {
                 this._panel.moveSlashSelection(1);
                 return Clutter.EVENT_STOP;
             }
-            if (
-                symbol === Clutter.KEY_Tab ||
-                symbol === Clutter.KEY_ISO_Left_Tab ||
-                ((symbol === Clutter.KEY_Return || symbol === Clutter.KEY_KP_Enter) && !shift)
-            ) {
+            if (!ctrl && (symbol === Clutter.KEY_Tab || symbol === Clutter.KEY_ISO_Left_Tab ||
+                ((symbol === Clutter.KEY_Return || symbol === Clutter.KEY_KP_Enter) && !shift))) {
                 // Stage F1: Tab / Enter on slash completion ONLY fills the input draft, never auto-sends!
                 this._panel.acceptSlashSelection();
                 return Clutter.EVENT_STOP;
             }
-            if (symbol === Clutter.KEY_Escape) {
-                this._panel.closeSlashMenu();
-                return Clutter.EVENT_STOP;
-            }
         }
 
-        if (symbol === Clutter.KEY_Escape && this._chatController?.busy) {
-            this._abort();
-            return Clutter.EVENT_STOP;
-        }
-        if (symbol === Clutter.KEY_Escape && this._editingTurnInfo && !this._chatController?.busy) {
-            this._cancelEditQuestion();
+        if (symbol === Clutter.KEY_Escape && !shift && !ctrl) {
+            if (this._panel?.isSlashMenuOpen) this._panel.closeSlashMenu();
+            else if (this._modelPicker?.isOpen) this._modelPicker.toggle(false);
+            else if (this._panel?.isSessionMenuOpen) this._panel.toggleSessionMenu(false);
+            else if (this._panel?.isFileAttachBarOpen) this._panel.toggleFileAttachBar(false);
+            else if (this._editingTurnInfo) this._cancelEditQuestion();
+            else return Clutter.EVENT_PROPAGATE;
             return Clutter.EVENT_STOP;
         }
         if (ctrl && (symbol === Clutter.KEY_n || symbol === Clutter.KEY_l) && !this._isBusyOrMutating()) {
             this._newSession();
             return Clutter.EVENT_STOP;
         }
-        if ((symbol === Clutter.KEY_Return || symbol === Clutter.KEY_KP_Enter) && !shift) {
+        if (!ctrl && !shift && (symbol === Clutter.KEY_Return || symbol === Clutter.KEY_KP_Enter)) {
             this._send();
             return Clutter.EVENT_STOP;
         }
@@ -1522,6 +1578,7 @@ export default class QuickChat extends Extension {
         await this._executePromptTurn({
             promptText: payload.promptForModel,
             displayUserText: payload.displayUserText,
+            hasAttachments: payload.hasAttachments,
             rewindUserMessageId: editTarget?.userMessageId || '',
             reuseExistingUserCard: false,
             clearEntry: true,
@@ -1573,6 +1630,7 @@ export default class QuickChat extends Extension {
     async _executePromptTurn({
         promptText,
         displayUserText = '',
+        hasAttachments = false,
         rewindUserMessageId = '',
         reuseExistingUserCard = false,
         userMessageId = '',
@@ -1654,7 +1712,7 @@ export default class QuickChat extends Extension {
             const messageId = `msg_${GLib.uuid_string_random()}`;
             const shownUserText = displayUserText || promptText;
 
-            capsule?.trackTurn(turnId);
+            if (capsule && !capsule.trackTurn(turnId)) return;
             this._chatController.activeTurnState = {
                 turnId,
                 userMessageId: effectiveUserMessageId,
@@ -1696,7 +1754,7 @@ export default class QuickChat extends Extension {
             this._setBusy(true);
             this._panel.setStatusIndicator('busy', '正在发送请求…');
         } finally {
-            this._sessionMutationLock = false;
+            if (lifeGen === this._lifecycleGeneration) this._sessionMutationLock = false;
         }
 
         const activeTurn = this._chatController?.activeTurnState;
@@ -1707,6 +1765,7 @@ export default class QuickChat extends Extension {
         try {
             const result = await this._chatController.client.request('prompt', {
                 message: promptText,
+                ...(hasAttachments ? {hasAttachments: true} : {}),
                 ...(shownUserText !== promptText ? {displayUserText: shownUserText} : {}),
                 turnId,
                 userMessageId: effectiveUserMessageId,
@@ -1846,10 +1905,12 @@ export default class QuickChat extends Extension {
 
         const lifeGen = this._lifecycleGeneration;
         const expectedTurnId = card.turnId || this._chatController.activeTurnState?.turnId || '';
+        const attemptToken = {};
+        target._approvalAttemptToken = attemptToken;
         target.validationHint = '';
         const answerSummary = formatAskUserAnswerSummary(target.questions, modifiedInput);
 
-        target.status = 'sending_approval';
+        setToolTraceStatus(card, target, 'sending_approval');
         target.approvalPhase = 'sending';
         target.pendingApprovalAction = skipAll ? 'skipped' : 'answered';
         target.pendingUserAnswerSummary = answerSummary;
@@ -1862,6 +1923,7 @@ export default class QuickChat extends Extension {
         this._panel?.setStatusIndicator('busy', skipAll ? '正在通知 AI 自行判断…' : '正在提交您的回答…');
 
         let sent = false;
+        let alreadyDelivered = false;
         let phase = '';
         try {
             const res = await this._chatController.client?.request('permission_response', {
@@ -1877,6 +1939,7 @@ export default class QuickChat extends Extension {
                 reason: skipAll ? '用户选择交由 AI 自行判断' : '用户在随问中提交了问题回答',
             });
             sent = Boolean(res?.sent);
+            alreadyDelivered = Boolean(res?.alreadyDelivered);
             phase = String(res?.phase || '');
         } catch (_) {
             sent = false;
@@ -1885,34 +1948,39 @@ export default class QuickChat extends Extension {
         if (
             !this._isSessionUnlockedAndAlive(lifeGen) ||
             card !== this._live ||
-            (expectedTurnId && this._chatController?.activeTurnState?.turnId !== expectedTurnId)
+            (expectedTurnId && this._chatController?.activeTurnState?.turnId !== expectedTurnId) ||
+            target._approvalAttemptToken !== attemptToken ||
+            target.status !== 'sending_approval' ||
+            target.approvalPhase === 'resolved' ||
+            target.approvalPhase === 'expired'
         ) {
             return;
         }
 
-        if (!sent) {
-            target.status = 'pending_approval';
+        if (!sent && !alreadyDelivered) {
+            setToolTraceStatus(card, target, 'pending_approval');
             target.approvalPhase = '';
             target.deliveryError = '回答未送达后端进程，请点击重试';
             card.selectedNodeId = target.id;
             card.dirtyToolNodeIds?.add(target.id);
             card.dirty.tools = true;
             card.dirty.toolsUrgent = true;
-            card.flushRender(true);
             this._panel?.setStatusIndicator('error', '⚠️ 回答未送达后端，请重试');
+            this._updateAiTabBadge();
+            card.flushRender(false);
             return;
         }
 
         // R1 & R11.4: Do NOT transition to 'running' until authoritative bridge `permission_resolved` ACK arrives!
-        // If `permission_resolved` already arrived before pipe callback settled, `target.status` is already updated.
-        if (target.status === 'sending_approval') {
-            target.approvalPhase = phase || 'awaiting_ack';
-            card.dirtyToolNodeIds?.add(target.id);
-            card.dirty.tools = true;
-            card.dirty.toolsUrgent = true;
-            card.scheduleRender();
-            this._panel?.setStatusIndicator('busy', '已发送回答，等待桥接确认…');
+        target.approvalPhase = phase || 'awaiting_ack';
+        if (alreadyDelivered) {
+            target.deliveryError = '已发送过回答，正在等待后端确认…';
         }
+        card.dirtyToolNodeIds?.add(target.id);
+        card.dirty.tools = true;
+        card.dirty.toolsUrgent = true;
+        card.scheduleRender();
+        this._panel?.setStatusIndicator('busy', alreadyDelivered ? '已提交回答，等待后端确认…' : '已发送回答，等待桥接确认…');
     }
 
     async _submitActiveToolDecision(card, decision, alwaysAllow = false) {
@@ -1924,10 +1992,12 @@ export default class QuickChat extends Extension {
 
         const lifeGen = this._lifecycleGeneration;
         const expectedTurnId = card.turnId || this._chatController.activeTurnState?.turnId || '';
+        const attemptToken = {};
+        target._approvalAttemptToken = attemptToken;
         const allow = decision === 'allow';
         const effectiveAlwaysAllow = Boolean(allow && alwaysAllow && target.allowSessionRule === true && target.scopeKey);
 
-        target.status = 'sending_approval';
+        setToolTraceStatus(card, target, 'sending_approval');
         target.approvalPhase = 'sending';
         target.pendingApprovalAction = allow ? (effectiveAlwaysAllow ? 'always' : 'allowed') : 'denied';
         target.deliveryError = '';
@@ -1939,6 +2009,7 @@ export default class QuickChat extends Extension {
         this._panel?.setStatusIndicator('busy', `正在发送 ${target.toolName} 授权指令…`);
 
         let sent = false;
+        let alreadyDelivered = false;
         let phase = '';
         try {
             const res = await this._chatController.client?.request('permission_response', {
@@ -1951,6 +2022,7 @@ export default class QuickChat extends Extension {
                 toolName: target.toolName,
             });
             sent = Boolean(res?.sent);
+            alreadyDelivered = Boolean(res?.alreadyDelivered);
             phase = String(res?.phase || '');
         } catch (_) {
             sent = false;
@@ -1959,33 +2031,40 @@ export default class QuickChat extends Extension {
         if (
             !this._isSessionUnlockedAndAlive(lifeGen) ||
             card !== this._live ||
-            (expectedTurnId && this._chatController?.activeTurnState?.turnId !== expectedTurnId)
+            (expectedTurnId && this._chatController?.activeTurnState?.turnId !== expectedTurnId) ||
+            target._approvalAttemptToken !== attemptToken ||
+            target.status !== 'sending_approval' ||
+            target.approvalPhase === 'resolved' ||
+            target.approvalPhase === 'expired'
         ) {
             return;
         }
 
-        if (!sent) {
-            target.status = 'pending_approval';
+        if (!sent && !alreadyDelivered) {
+            setToolTraceStatus(card, target, 'pending_approval');
             target.approvalPhase = '';
             target.deliveryError = '授权指令未送达后端进程，请点击按钮重试';
             card.selectedNodeId = target.id;
             card.dirtyToolNodeIds?.add(target.id);
             card.dirty.tools = true;
             card.dirty.toolsUrgent = true;
-            card.flushRender(true);
             this._panel?.setStatusIndicator('error', `⚠️ ${target.toolName} 授权未送达，请重试`);
+            this._updateAiTabBadge();
+            card.flushRender(false);
             return;
         }
 
         // R1: Wait for authoritative bridge `permission_resolved` ACK before leaving approval or releasing same-scope nodes!
-        if (target.status === 'sending_approval') {
-            target.approvalPhase = phase || 'awaiting_ack';
-            card.dirtyToolNodeIds?.add(target.id);
-            card.dirty.tools = true;
-            card.dirty.toolsUrgent = true;
-            card.scheduleRender();
-            this._panel?.setStatusIndicator('busy', `已发送 ${target.toolName} 授权，等待桥接确认…`);
+        target.approvalPhase = phase || 'awaiting_ack';
+        if (alreadyDelivered) {
+            target.deliveryError = '已发送过授权，正在等待后端确认…';
         }
+        card.dirtyToolNodeIds?.add(target.id);
+        card.dirty.tools = true;
+        card.dirty.toolsUrgent = true;
+        card.scheduleRender();
+        this._panel?.setStatusIndicator('busy',
+            alreadyDelivered ? `已发送 ${target.toolName} 授权，等待后端确认…` : `已发送 ${target.toolName} 授权，等待桥接确认…`);
     }
 
     _onEvent(event) {
@@ -2073,58 +2152,32 @@ export default class QuickChat extends Extension {
                 activeTurn.state = 'streaming';
             }
             if (this._live && this._live.text && !this._live.text.endsWith('\n')) {
-                this._live.text = appendBoundedInMemoryText(this._live.text, '\n\n');
+                appendCardText(this._live, '\n\n');
                 this._live.dirty.text = true;
             }
         }
 
         if (event.type === 'message_update') {
             const delta = event.assistantMessageEvent;
-            const awaiting = this._tracePanel.hasPendingApprovalNodes(this._live);
-            if (delta?.type === 'thinking_delta' && delta.delta) {
+            const thinking = delta?.type === 'thinking_delta' || delta?.type === 'thinking_replace';
+            const field = thinking ? 'thinking' : 'text';
+            const replace = delta?.type === `${field}_replace`;
+            const append = delta?.type === `${field}_delta`;
+            if ((replace && typeof delta[field] === 'string') || (append && delta.delta)) {
+                const awaiting = this._tracePanel.hasPendingApprovalNodes(this._live);
                 const card = this._ensureLiveCard(event);
-                card.thinking = appendBoundedInMemoryText(card.thinking, delta.delta);
-                card.dirty.thinking = true;
-                if (!card.thinkingHadContent && card.thinking.trim()) {
+                if (append && !thinking) appendCardText(card, delta.delta);
+                else card[field] = appendBoundedInMemoryText(replace ? '' : card[field], replace ? delta[field] : delta.delta);
+                card.dirty[field] = true;
+                const firstThinking = thinking && !card.thinkingHadContent && card.thinking.trim();
+                if (firstThinking) {
                     card.thinkingHadContent = true;
                     card.dirty.tools = true;
                     if (!card.text) card.dirty.text = true;
                 }
                 if (!awaiting) {
                     if (activeTurn) activeTurn.state = 'streaming';
-                    this._panel.setStatusIndicator('busy', '深度思考中…');
-                }
-                card.scheduleRender();
-            } else if (delta?.type === 'thinking_replace' && typeof delta.thinking === 'string') {
-                const card = this._ensureLiveCard(event);
-                card.thinking = appendBoundedInMemoryText('', delta.thinking);
-                card.dirty.thinking = true;
-                if (!card.thinkingHadContent && card.thinking.trim()) {
-                    card.thinkingHadContent = true;
-                    card.dirty.tools = true;
-                    if (!card.text) card.dirty.text = true;
-                }
-                if (!awaiting) {
-                    if (activeTurn) activeTurn.state = 'streaming';
-                    this._panel.setStatusIndicator('busy', '深度思考中…');
-                }
-                card.scheduleRender();
-            } else if (delta?.type === 'text_delta' && delta.delta) {
-                const card = this._ensureLiveCard(event);
-                card.text = appendBoundedInMemoryText(card.text, delta.delta);
-                card.dirty.text = true;
-                if (!awaiting) {
-                    if (activeTurn) activeTurn.state = 'streaming';
-                    this._panel.setStatusIndicator('busy', '正在生成回答…');
-                }
-                card.scheduleRender();
-            } else if (delta?.type === 'text_replace' && typeof delta.text === 'string') {
-                const card = this._ensureLiveCard(event);
-                card.text = appendBoundedInMemoryText('', delta.text);
-                card.dirty.text = true;
-                if (!awaiting) {
-                    if (activeTurn) activeTurn.state = 'streaming';
-                    this._panel.setStatusIndicator('busy', '正在生成回答…');
+                    this._panel.setStatusIndicator('busy', thinking ? '深度思考中…' : '正在生成回答…');
                 }
                 card.scheduleRender();
             }
@@ -2133,7 +2186,6 @@ export default class QuickChat extends Extension {
         if (event.type === 'tool_execution_start' || event.type === 'tool_execution_update') {
             const card = this._ensureLiveCard(event);
             const {node, stillWaiting} = applyToolTraceEventToCard(card, event, {
-                findOrCreateNode: (targetCard, info) => this._tracePanel.findOrCreateToolNode(targetCard, info),
                 activeTurn,
             });
             if (!card.text) card.dirty.text = true;
@@ -2151,7 +2203,6 @@ export default class QuickChat extends Extension {
         if (event.type === 'permission_request') {
             const card = this._ensureLiveCard(event);
             const {node} = applyToolTraceEventToCard(card, event, {
-                findOrCreateNode: (targetCard, info) => this._tracePanel.findOrCreateToolNode(targetCard, info),
                 activeTurn,
             });
             if (!card.text) card.dirty.text = true;
@@ -2177,7 +2228,6 @@ export default class QuickChat extends Extension {
             const card = this._live || (event.autoApproved ? this._ensureLiveCard(event) : null);
             if (card?.toolNodes) {
                 const {node, nextPending, allow} = applyToolTraceEventToCard(card, event, {
-                    findOrCreateNode: (targetCard, info) => this._tracePanel.findOrCreateToolNode(targetCard, info),
                     activeTurn,
                 });
                 if (!card.text) card.dirty.text = true;
@@ -2203,22 +2253,29 @@ export default class QuickChat extends Extension {
         if (event.type === 'permission_response_rejected' || event.type === 'permission_ack_timeout') {
             const card = this._live;
             if (card?.toolNodes && event.requestId) {
-                const node = card.toolNodes.find(n => n.requestId === event.requestId);
-                if (node && (node.status === 'sending_approval' || node.status === 'pending_approval')) {
+                const node = getToolTraceIndex(card).byRequestId.get(event.requestId);
+                if (node && getToolTraceIndex(card).pending.has(node)) {
                     if (event.reason === 'unknown_or_expired_request_id') {
-                        node.status = 'denied';
-                        node.approvalState = 'timed_out';
                         node.approvalPhase = 'expired';
+                        setToolTraceStatus(card, node, 'denied');
+                        node.approvalState = 'timed_out';
                         node.deliveryError = '该审批请求在桥接端已过期或已结束';
-                        const nextPending = card.toolNodes.find(
-                            n => n.status === 'pending_approval' || n.status === 'sending_approval'
-                        );
+                        const nextPending = getToolTraceIndex(card).pending.values().next().value;
                         card.selectedNodeId = nextPending ? nextPending.id : node.id;
                         if (activeTurn) {
                             activeTurn.state = nextPending ? 'awaiting_approval' : 'streaming';
                         }
+                    } else if (event.reason === 'dsh_ack_timeout') {
+                        // DSH SDK JSON-RPC replies are one-shot writes; do not pretend a resend is possible
+                        setToolTraceStatus(card, node, 'sending_approval');
+                        node.approvalPhase = 'awaiting_ack';
+                        node.deliveryError = '授权已写入 DSH 管道但长时间未收到后端执行确认（不可重复提交），可继续等待或点击「停止」';
+                        card.selectedNodeId = node.id;
+                        if (activeTurn) {
+                            activeTurn.state = 'awaiting_approval';
+                        }
                     } else {
-                        node.status = 'pending_approval';
+                        setToolTraceStatus(card, node, 'pending_approval');
                         node.approvalPhase = '';
                         node.deliveryError = event.type === 'permission_ack_timeout'
                             ? '等待桥接确认超时，请点击重试或停止当前回合'
@@ -2232,8 +2289,8 @@ export default class QuickChat extends Extension {
                     card.dirty.tools = true;
                     card.dirty.toolsUrgent = true;
                     this._updateAiTabBadge();
-                    card.flushRender(true);
                     this._panel.setStatusIndicator('error', `⚠️ ${node.deliveryError}`);
+                    card.flushRender(false);
                 }
             }
         }
@@ -2242,7 +2299,6 @@ export default class QuickChat extends Extension {
             const card = this._ensureLiveCard(event);
             if (card?.toolNodes) {
                 applyToolTraceEventToCard(card, event, {
-                    findOrCreateNode: (targetCard, info) => this._tracePanel.findOrCreateToolNode(targetCard, info),
                     activeTurn,
                 });
                 if (!card.text) card.dirty.text = true;
@@ -2253,7 +2309,6 @@ export default class QuickChat extends Extension {
         if (event.type === 'tool_batch_end') {
             if (this._live?.toolNodes) {
                 applyToolTraceEventToCard(this._live, event, {
-                    findOrCreateNode: (targetCard, info) => this._tracePanel.findOrCreateToolNode(targetCard, info),
                     activeTurn,
                 });
                 this._live.scheduleRender();
@@ -2343,7 +2398,6 @@ export default class QuickChat extends Extension {
                         type: 'agent_settled',
                         status: terminalStatus,
                     }, {
-                        findOrCreateNode: (targetCard, info) => this._tracePanel.findOrCreateToolNode(targetCard, info),
                         activeTurn,
                     });
                 }
@@ -2431,7 +2485,11 @@ export default class QuickChat extends Extension {
     }
 
     async _abort() {
-        if (!this._chatController?.client || !this._chatController.busy) return;
+        if (!this._chatController?.busy) {
+            this._capsule?.stopBeforeTurn();
+            return;
+        }
+        if (!this._chatController.client || this._chatController.activeTurnState?.state === 'cancelling') return;
         const lifeGen = this._lifecycleGeneration;
         const generation = this._chatController.clientGeneration;
         const targetTurnId = this._chatController.activeTurnState?.turnId || '';
@@ -2447,6 +2505,7 @@ export default class QuickChat extends Extension {
                 generation === this._chatController?.clientGeneration &&
                 (!targetTurnId || !this._chatController.activeTurnState || this._chatController.activeTurnState.turnId === targetTurnId)
             ) {
+                this._capsule?.recordEvent({type: 'turn_settled', turnId: targetTurnId, errorMessage: error.message});
                 this._chatController.stopClient();
                 this._setBusy(false);
                 this._panel?.setStatusIndicator('error', `已断开：${error.message}`);
@@ -2460,6 +2519,7 @@ export default class QuickChat extends Extension {
             this._chatController.activeTurnState &&
             this._chatController.activeTurnState.turnId === targetTurnId
         ) {
+            this._capsule?.recordEvent({type: 'turn_settled', turnId: targetTurnId, status: 'cancelled'});
             this._chatController.activeTurnState = null;
             this._setBusy(false);
             this._panel?.setStatusIndicator('ready', '已停止生成');
@@ -2603,7 +2663,7 @@ export default class QuickChat extends Extension {
                     this._live.selectedNodeId = pendingNode.id;
                     this._live.dirty.tools = true;
                     this._live.dirty.toolsUrgent = true;
-                    this._live.flushRender?.(true);
+                    this._live.flushRender?.(false);
                 }
             }
             this._panel?.scrollBottom(true, true);
@@ -2697,16 +2757,37 @@ export default class QuickChat extends Extension {
         }
     }
 
+    _invalidateSessionMenuScan() {
+        this._sessionListDirtyGen = (this._sessionListDirtyGen ?? 0) + 1;
+        this._sessionMenuScan = null;
+    }
+
     async _refreshSessionMenuState() {
         if (!this._isSessionUnlockedAndAlive() || !this._panel) return;
         const lifeGen = this._lifecycleGeneration;
-        const currentSessionId = this._getSettingString('session-id', '');
-        const explicitPrev = this._getSettingString('previous-session-id', '');
+        const panel = this._panel;
+        const dirtyGen = this._sessionListDirtyGen ?? 0;
+        const generation = this._sessionMenuGen = (this._sessionMenuGen ?? 0) + 1;
+        let scan = this._sessionMenuScan;
+        if (scan?.panel !== panel || scan.lifeGen !== lifeGen || scan.dirtyGen !== dirtyGen) {
+            scan = {panel, lifeGen, dirtyGen, promise: listStoredSessionsAsync({metadataOnly: true})};
+            this._sessionMenuScan = scan;
+        }
         try {
-            const sessions = await listStoredSessionsAsync();
-            if (!this._isSessionUnlockedAndAlive(lifeGen) || !this._panel?.isSessionMenuOpen) return;
+            const sessions = await scan.promise;
+            if (generation !== this._sessionMenuGen || !this._isSessionUnlockedAndAlive(lifeGen) ||
+                this._panel !== panel || !panel.isSessionMenuOpen) return;
+            const currentSessionId = this._getSettingString('session-id', '');
+            const explicitPrev = this._getSettingString('previous-session-id', '');
             const previousSessionId = resolvePreviousSessionId(sessions, currentSessionId, explicitPrev);
             const prevObj = sessions.find(s => s.sessionId === previousSessionId);
+            // The session store already returns newest-first metadata.
+            const recentSessions = [];
+            for (const {sessionId, preview, messageCount, updatedAt} of sessions) {
+                if (sessionId === currentSessionId || !(messageCount > 0)) continue;
+                recentSessions.push({sessionId, preview, messageCount, updatedAt});
+                if (recentSessions.length === 5) break;
+            }
             const cleanupPlan = planSessionRetentionCleanup(sessions, {
                 currentSessionId,
                 previousSessionId,
@@ -2721,11 +2802,15 @@ export default class QuickChat extends Extension {
                 archivedCount,
                 previousSessionId,
                 previousPreview: prevObj?.preview || '',
+                recentSessions,
                 cleanupPlan,
                 saveWarning: this._diagState?.sessionSaveWarning || '',
                 canUndoLastRewind: Boolean(this._canUndoLastRewind),
             });
-        } catch (_) {}
+        } catch (_) {
+        } finally {
+            if (this._sessionMenuScan === scan) this._sessionMenuScan = null;
+        }
     }
 
     async _flushBeforeSessionTransition(actionLabel = '切换会话') {
@@ -2753,7 +2838,7 @@ export default class QuickChat extends Extension {
     }
 
     async _restoreSessionById(targetSessionId) {
-        if (!this._chatController || this._isBusyOrMutating()) return;
+        if (!this._isSessionUnlockedAndAlive() || !this._chatController || this._isBusyOrMutating()) return;
         let validTarget = '';
         try {
             validTarget = validateSessionId(targetSessionId);
@@ -2792,7 +2877,7 @@ export default class QuickChat extends Extension {
                 }
             });
         } finally {
-            this._sessionMutationLock = false;
+            if (lifeGen === this._lifecycleGeneration) this._sessionMutationLock = false;
         }
     }
 
@@ -2857,6 +2942,7 @@ export default class QuickChat extends Extension {
             }
 
             const nextSessionId = GLib.uuid_string_random();
+            this._invalidateSessionMenuScan();
             this._resetTransientComposerState(nextSessionId);
             this._setSessionId(nextSessionId);
             this._panel?.setStatusIndicator('busy', '正在建立新会话…');
@@ -2876,12 +2962,24 @@ export default class QuickChat extends Extension {
             return;
         }
         const lifeGen = this._lifecycleGeneration;
-        const protectedIds = [
-            this._getSettingString('session-id', ''),
-            this._getSettingString('previous-session-id', ''),
-        ].filter(Boolean);
         try {
-            const res = await executeApprovedSessionCleanupAsync(candidateIds, {protectedIds});
+            const sessions = await listStoredSessionsAsync();
+            if (!this._isSessionUnlockedAndAlive(lifeGen)) return;
+            const currentSessionId = this._getSettingString('session-id', '');
+            const previousSessionId = resolvePreviousSessionId(sessions, currentSessionId,
+                this._getSettingString('previous-session-id', ''));
+            const cleanupPlan = planSessionRetentionCleanup(sessions, {
+                currentSessionId,
+                previousSessionId,
+                maxSessions: this._getSettingInt('session-retention-max-count', 20),
+                maxAgeDays: this._getSettingInt('session-retention-max-days', 30),
+            });
+            const approved = new Set(candidateIds);
+            const eligible = cleanupPlan.candidatesToDelete.map(c => c.sessionId).filter(id => approved.has(id));
+            const res = await executeApprovedSessionCleanupAsync(eligible, {
+                protectedIds: [currentSessionId, previousSessionId].filter(Boolean),
+            });
+            if (res?.deletedCount > 0) this._invalidateSessionMenuScan();
             if (!this._isSessionUnlockedAndAlive(lifeGen)) return;
             this._panel?.setStatusIndicator('ready', `✓ 已清理 ${res.deletedCount} 个超出保留策略的旧会话`);
             this._scheduleTimeout(3000, () => {
@@ -2950,6 +3048,7 @@ export default class QuickChat extends Extension {
             }
 
             const nextSessionId = GLib.uuid_string_random();
+            this._invalidateSessionMenuScan();
             this._rememberPreviousNonEmptySessionId(currentId);
             if (controller.startNewSession(nextSessionId, () => this._setSessionId(nextSessionId))) {
                 this._capsule?.reset();
@@ -2995,7 +3094,10 @@ export default class QuickChat extends Extension {
         this._sessionMutationLock = false;
         this._sessionSwitchInFlight = false;
         this._browserLaunch = null;
+        this._menuApiKeyRefresh = null;
+        this._sessionMenuScan = null;
 
+        this._hideChatWork();
         this._cancelScheduledWork();
 
         this._unregisterGlobalKeybindings();
@@ -3025,7 +3127,10 @@ export default class QuickChat extends Extension {
             if (this._themeSig2) {
                 try { this._interfaceSettings.disconnect(this._themeSig2); } catch (_) {}
             }
-            this._themeSig1 = this._themeSig2 = 0;
+            if (this._animationsSig) {
+                try { this._interfaceSettings.disconnect(this._animationsSig); } catch (_) {}
+            }
+            this._themeSig1 = this._themeSig2 = this._animationsSig = 0;
             this._interfaceSettings = null;
         }
 

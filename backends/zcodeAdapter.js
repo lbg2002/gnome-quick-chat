@@ -5,7 +5,6 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {BaseBackendAdapter} from './baseAdapter.js';
-import {resolveDesktopAssistantPrompt} from '../core/dshModelCatalog.js';
 import {
     buildZCodeArgs,
     normalizeEffectiveAgentMode,
@@ -52,14 +51,14 @@ function createDefaultZCodeConfigIo() {
 function createDefaultZCodeConfigAsyncIo() {
     return {
         homeDir: GLib.get_home_dir(),
-        fileExistsAsync: async p => {
-            const info = await readFileBytesBoundedAsync(p, 16);
+        fileExistsAsync: async (p, cancellable) => {
+            const info = await readFileBytesBoundedAsync(p, 16, cancellable);
             return info.exists;
         },
-        readJsonAsync: (p, opts = {}) => readJsonFileAsync(p, opts.maxBytes),
+        readJsonAsync: (p, opts = {}) => readJsonFileAsync(p, opts.maxBytes, opts.cancellable),
         getRuntimeDir: getPrivateRuntimeDir,
         makeUuid: () => GLib.uuid_string_random(),
-        writePrivateFileAsync: (p, bytes) => writePrivateFileAsync(p, bytes),
+        writePrivateFileAsync: (p, bytes, cancellable) => writePrivateFileAsync(p, bytes, cancellable),
         removeFile: removeFileQuietly,
     };
 }
@@ -68,8 +67,8 @@ export function createIsolatedZCodeConfigOverride(config, ioEnv = null) {
     return prepareZCodeConfigOverride(config, ioEnv || createDefaultZCodeConfigIo());
 }
 
-export function createIsolatedZCodeConfigOverrideAsync(config, asyncIoEnv = null) {
-    return prepareZCodeConfigOverrideAsync(config, asyncIoEnv || createDefaultZCodeConfigAsyncIo());
+export function createIsolatedZCodeConfigOverrideAsync(config, asyncIoEnv = null, cancellable = null) {
+    return prepareZCodeConfigOverrideAsync(config, asyncIoEnv || createDefaultZCodeConfigAsyncIo(), cancellable);
 }
 
 export class ZCodeAdapter extends BaseBackendAdapter {
@@ -81,7 +80,7 @@ export class ZCodeAdapter extends BaseBackendAdapter {
         emitEvent,
         modelConfigIo = null,
     } = {}) {
-        super('zcode', {emitEvent});
+        super('zcode', {emitEvent, removeTempFile: removeFileQuietly});
         this._turns = turns;
         this._store = store;
         this._approvedScopes = approvedScopes || new Set();
@@ -111,6 +110,11 @@ export class ZCodeAdapter extends BaseBackendAdapter {
             catalog: cat,
             models: [],
         };
+    }
+
+    async ensureSessionLoaded(sessionStore) {
+        // Check the runtime context only when an accepted model is about to use it.
+        await sessionStore?.load();
     }
 
     async restoreSession(sessionStore) {
@@ -171,7 +175,7 @@ export class ZCodeAdapter extends BaseBackendAdapter {
         const useZCodePromptFile = Boolean(this._runtime?.bridgePath);
 
         try {
-            zcodeIsolated = await createIsolatedZCodeConfigOverrideAsync(this._config, this._modelConfigIo);
+            zcodeIsolated = await createIsolatedZCodeConfigOverrideAsync(this._config, this._modelConfigIo, turn.cancellable);
             if (zcodeIsolated.tempFilePath) {
                 turn.tempFiles.push(zcodeIsolated.tempFilePath);
             }
@@ -194,8 +198,7 @@ export class ZCodeAdapter extends BaseBackendAdapter {
             ({remoteId, prompt: effectiveCliPrompt} = this.prepareCliContext(budgetCheck.promptText, {
                 memoryContext, allowResume: !disableResume,
                 workspace, specialDirs, mode: effectiveMode,
-                assistantInstructions: [resolveDesktopAssistantPrompt(this._config?.assistantInstructions),
-                    turnMeta.memoryInstructions].filter(Boolean).join('\n'),
+                assistantInstructions: this.composeAssistantInstructions(this._config, turnMeta),
             }));
             validateCliPromptLength(effectiveCliPrompt, {viaArgv: !useZCodePromptFile});
             if (useZCodePromptFile) {
@@ -234,20 +237,7 @@ export class ZCodeAdapter extends BaseBackendAdapter {
             return {disposition: 'rejected_before_send', turnId: turn.id, error};
         }
 
-        const updatedCtxCfg = this._getSessionContextConfig();
-        this._store?.appendMessage(
-            {
-                id: turnMeta.userMessageId,
-                turnId: turn.id,
-                role: 'user',
-                content: budgetCheck.promptText,
-                ...(turnMeta.displayUserText ? {displayText: turnMeta.displayUserText} : {}),
-                ...(turnMeta.userCreatedAt ? {createdAt: turnMeta.userCreatedAt} : {}),
-                ...(turnMeta.userTs ? {ts: turnMeta.userTs} : {}),
-            },
-            'zcode',
-            updatedCtxCfg
-        );
+        this.persistUserTurnRecord(turnMeta, turn, budgetCheck.promptText);
 
         const turnExtraEnv = {
             ...zcodeIsolated.env,
@@ -282,17 +272,7 @@ export class ZCodeAdapter extends BaseBackendAdapter {
     }
 
     async cancel(turnId = '') {
-        const active = this._turns?.activeTurn;
-        if (!active || active.finalized) return {aborted: false};
-        if (turnId && active.id !== String(turnId)) return {aborted: false, stale: true};
-        const ctxCfg = this._getSessionContextConfig();
-        this._turns.cancelActiveTurn({
-            onPersistAssistant: m => this._store?.appendMessage(m, 'zcode', ctxCfg),
-            onTerminateProcess: proc => terminateTurnProcess(active, proc),
-            onCleanupTempFiles: files => files.forEach(removeFileQuietly),
-        });
-        this._store?.clearRemoteSessionId('turn_cancelled');
-        return {aborted: true, turnId: active.id};
+        return this.cancelActiveCliTurn(turnId, terminateTurnProcess);
     }
 
     respondPermission({
@@ -384,10 +364,19 @@ export class ZCodeAdapter extends BaseBackendAdapter {
                 return;
             }
             writeAllBytesAsync(turn.stdin, bytes, GLib.PRIORITY_DEFAULT, turn.cancellable).then(
-                () => {
-                    try {
-                        turn.stdin?.flush_async?.(GLib.PRIORITY_DEFAULT, turn.cancellable, () => {});
-                    } catch (_) {}
+                async () => {
+                    if (typeof turn.stdin?.flush_async === 'function') {
+                        await new Promise(done => {
+                            try {
+                                turn.stdin.flush_async(GLib.PRIORITY_DEFAULT, turn.cancellable, (st, res) => {
+                                    try { st?.flush_finish?.(res); } catch (_) {}
+                                    done();
+                                });
+                            } catch (_) {
+                                done();
+                            }
+                        });
+                    }
 
                     const markRes = this._turns.markApprovalWriteCompleted(turn, cleanReqId);
                     if (!markRes.ok || markRes.alreadySettled) {

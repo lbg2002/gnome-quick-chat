@@ -352,10 +352,12 @@ export function preparePromptWithinBudget(rawPromptText, {
         };
     }
 
-    const effectiveCtx = Math.max(64, Number(contextWindowTokens) || DEFAULT_CONTEXT_WINDOW_TOKENS);
+    const configuredCtx = Number(contextWindowTokens);
+    const effectiveCtx = Number.isFinite(configuredCtx) && configuredCtx > 0
+        ? configuredCtx : DEFAULT_CONTEXT_WINDOW_TOKENS;
     const effectiveReserve = resolveEffectiveReserveOutputTokens(effectiveCtx, reserveOutputTokens);
     const sysTokens = estimateTextTokens(systemPrompt) + 8;
-    const availableInputTokens = Math.max(16, effectiveCtx - effectiveReserve - sysTokens);
+    const availableInputTokens = Math.max(0, effectiveCtx - effectiveReserve - sysTokens);
     const promptTokens = estimateTextTokens(text) + 6;
     const exceedsChars = text.length > maxPromptChars;
     const exceedsTokens = promptTokens > availableInputTokens;
@@ -390,18 +392,53 @@ export function preparePromptWithinBudget(rawPromptText, {
         };
     }
 
-    const charRatio = exceedsChars ? maxPromptChars / text.length : 1;
-    const tokenRatio = exceedsTokens ? (availableInputTokens * 0.90) / promptTokens : 1;
-    const ratio = Math.max(0.05, Math.min(charRatio, tokenRatio));
-    const keepLen = Math.max(64, Math.floor(text.length * ratio));
-    const truncatedText = `${text.slice(0, keepLen)}\n\n[注：原始输入过长，已按上下文窗口上限保留前 ${keepLen} 字符]`;
+    const notice = keepLen => `\n\n[注：原始输入过长，已按上下文窗口上限保留前 ${keepLen} 字符]`;
+    const minimumNotice = notice(1);
+    let low = 1;
+    // Combined ASCII estimates can save one token compared with summing separate estimates.
+    let high = Math.min(text.length - 1, maxPromptChars - minimumNotice.length,
+        Math.floor((availableInputTokens - 6 - estimateTextTokens(minimumNotice) + 1) * 3.5));
+    let keepLen = 0;
+    let truncatedText = '';
+    let estimatedTokens = 0;
+    while (low <= high) {
+        const length = Math.floor((low + high) / 2);
+        const candidate = text.slice(0, length) + notice(length);
+        const tokens = estimateTextTokens(candidate) + 6;
+        if (candidate.length <= maxPromptChars && tokens <= availableInputTokens) {
+            keepLen = length;
+            truncatedText = candidate;
+            estimatedTokens = tokens;
+            low = length + 1;
+        } else {
+            high = length - 1;
+        }
+    }
+    if (keepLen && /[\uD800-\uDBFF]/.test(text[keepLen - 1]) && /[\uDC00-\uDFFF]/.test(text[keepLen])) {
+        keepLen--;
+        truncatedText = text.slice(0, keepLen) + notice(keepLen);
+        estimatedTokens = estimateTextTokens(truncatedText) + 6;
+    }
+    if (!keepLen || estimatedTokens > availableInputTokens) {
+        return {
+            ok: false,
+            rejected: true,
+            truncated: false,
+            promptText: text,
+            estimatedTokens: promptTokens,
+            availableInputTokens,
+            reserveOutputTokens: effectiveReserve,
+            contextWindowTokens: effectiveCtx,
+            warning: '剩余上下文预算不足以保留输入和截断提示，请精简内容后重试',
+        };
+    }
 
     return {
         ok: true,
         rejected: false,
         truncated: true,
         promptText: truncatedText,
-        estimatedTokens: estimateTextTokens(truncatedText) + 6,
+        estimatedTokens,
         availableInputTokens,
         reserveOutputTokens: effectiveReserve,
         contextWindowTokens: effectiveCtx,
@@ -523,7 +560,13 @@ export function buildBudgetedContextMessages(messages, optionsOrMaxMessages = DE
                     maxPromptChars: maxHistoryChars,
                     allowTruncate: true,
                 });
-                selectedGroupsReversed.push([{role: 'user', content: bounded.promptText || latestUser.content}]);
+                if (!bounded.ok || !bounded.promptText) {
+                    throw new Error(
+                        bounded.warning ||
+                        `当前提问超过模型输入窗口上限（总窗口 ${contextWindowTokens} tokens），请精简内容后重试`
+                    );
+                }
+                selectedGroupsReversed.push([{role: 'user', content: bounded.promptText}]);
             }
         }
         break;
