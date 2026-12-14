@@ -53,7 +53,8 @@ export class CodexAdapter extends BaseBackendAdapter {
     }) {
         const budgetCheck = preparePromptWithinBudget(promptText, {allowTruncate: false});
         if (!budgetCheck.ok) {
-            throw new Error(budgetCheck.warning || '当前提问超出单次输入上限');
+            return {disposition: 'rejected_budget', turnId: turnMeta.turnId,
+                error: budgetCheck.warning || '当前提问超出单次输入上限'};
         }
 
         const cancellable = new Gio.Cancellable();
@@ -99,22 +100,12 @@ export class CodexAdapter extends BaseBackendAdapter {
                 stdinPrompt: useCodexStdin,
             });
         } catch (prepErr) {
-            this._store?.clearRemoteSessionId('prep_failed');
-            if (this._turns.isCurrent(turn)) {
-                this._turns.finalizeTurn(turn, {
-                    status: turn.aborted ? 'cancelled' : 'failed',
-                    errorText: turn.aborted ? '' : prepErr.message,
-                });
-            }
-            if (turn.aborted) {
-                return {disposition: 'cancelled', turnId: turn.id};
-            }
-            throw prepErr;
+            return this.rejectBeforeSend(turn, prepErr);
         }
 
-        this.persistUserTurnRecord(turnMeta, turn, budgetCheck.promptText);
-
         return spawnManagedCliTurn({
+            onSpawned: () => this.recordDispatch(turnMeta, turn,
+                () => this.persistUserTurnRecord(turnMeta, turn, budgetCheck.promptText)),
             backend: 'codex',
             runtime: this._runtime,
             config: this._config,

@@ -136,7 +136,8 @@ export class ZCodeAdapter extends BaseBackendAdapter {
     }) {
         const budgetCheck = preparePromptWithinBudget(promptText, {allowTruncate: false});
         if (!budgetCheck.ok) {
-            throw new Error(budgetCheck.warning || '当前提问超出单次输入上限');
+            return {disposition: 'rejected_budget', turnId: turnMeta.turnId,
+                error: budgetCheck.warning || '当前提问超出单次输入上限'};
         }
 
         const cancellable = new Gio.Cancellable();
@@ -163,8 +164,7 @@ export class ZCodeAdapter extends BaseBackendAdapter {
         const requireBridgeHandshake = modeInfo.native.bridgeApproval;
         if (requireBridgeHandshake && !this._runtime?.bridgePath) {
             const err = new Error('未找到 ZCode 权限审批桥接模块（zcodeBridge.cjs），已阻止在需审批模式下启动任务');
-            this._turns.finalizeTurn(turn, {status: 'failed', errorText: err.message});
-            throw err;
+            return this.rejectBeforeSend(turn, err);
         }
 
         let zcodeIsolated = {env: {}, tempFilePath: '', resolvedProvider: '', resolvedModel: ''};
@@ -229,15 +229,8 @@ export class ZCodeAdapter extends BaseBackendAdapter {
             });
         } catch (prepErr) {
             turn.tempFiles.splice(0).forEach(removeFileQuietly);
-            if (turn.aborted || !this._turns.isCurrent(turn)) {
-                return {disposition: 'cancelled', turnId: turn.id};
-            }
-            const error = prepErr?.message || String(prepErr);
-            this._turns.finalizeTurn(turn, {status: 'failed', errorText: error, emitEvents: false});
-            return {disposition: 'rejected_before_send', turnId: turn.id, error};
+            return this.rejectBeforeSend(turn, prepErr);
         }
-
-        this.persistUserTurnRecord(turnMeta, turn, budgetCheck.promptText);
 
         const turnExtraEnv = {
             ...zcodeIsolated.env,
@@ -248,6 +241,8 @@ export class ZCodeAdapter extends BaseBackendAdapter {
         };
 
         return spawnManagedCliTurn({
+            onSpawned: () => this.recordDispatch(turnMeta, turn,
+                () => this.persistUserTurnRecord(turnMeta, turn, budgetCheck.promptText)),
             backend: 'zcode',
             runtime: this._runtime,
             config: this._config,

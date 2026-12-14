@@ -97,7 +97,7 @@ export class BaseBackendAdapter {
     }
 
     persistUserTurnRecord(turnMeta, turn, promptText) {
-        this._store?.appendMessage({
+        return this._store?.appendMessage({
             id: turnMeta.userMessageId,
             turnId: turn.id,
             role: 'user',
@@ -106,6 +106,29 @@ export class BaseBackendAdapter {
             ...(turnMeta.userCreatedAt ? {createdAt: turnMeta.userCreatedAt} : {}),
             ...(turnMeta.userTs ? {ts: turnMeta.userTs} : {}),
         }, this.backendId, this._getSessionContextConfig());
+    }
+
+    recordDispatch(turnMeta, turn, persist) {
+        // A local persistence failure must not unwind stream/process ownership
+        // or make a dispatched action look safe to resend.
+        turn.dispatched = true;
+        const failed = () => {
+            if (!turn.finalized) turn.error ||= '请求已发送，但本地记录未保存';
+        };
+        try {
+            turnMeta.dispatched = true;
+            const write = persist();
+            write?.then?.(result => { if (result?.ok === false) failed(); }, failed);
+        } catch (_) { failed(); }
+    }
+
+    rejectBeforeSend(turn, error) {
+        if (turn.aborted || !this._turns.isCurrent(turn)) {
+            return {disposition: 'cancelled', turnId: turn.id};
+        }
+        const detail = error?.message || String(error);
+        this._turns.finalizeTurn(turn, {status: 'failed', errorText: detail, emitEvents: false});
+        return {disposition: 'rejected_before_send', turnId: turn.id, error: detail};
     }
 
     cancelActiveCliTurn(turnId, onTerminateProcess) {

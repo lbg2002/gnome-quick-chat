@@ -1157,6 +1157,7 @@ export class HistoryWindowController {
         this.hotCachedCount = 0;
         this.pagedIndexEntryCount = 0;
         this.externalArchivedCount = 0;
+        this.nextBeforeArchiveOffset = null;
     }
 
     get mountedCount() {
@@ -1185,6 +1186,7 @@ export class HistoryWindowController {
 
     setExternalArchivedCount(count = 0) {
         this.externalArchivedCount = Math.max(0, Number(count) || 0);
+        this.nextBeforeArchiveOffset = null;
     }
 
     _rebuildPaginationIndex() {
@@ -1291,6 +1293,7 @@ export class HistoryWindowController {
             this.windowStart = Math.max(0, this.windowStart - 1);
             this.windowEnd = Math.max(this.windowStart, this.windowEnd - 1);
             this.externalArchivedCount++;
+            this.nextBeforeArchiveOffset = null;
             this.compactedCount++;
         }
 
@@ -1312,9 +1315,10 @@ export class HistoryWindowController {
         this.hotCachedCount = 0;
         this.pagedIndexEntryCount = 0;
         this.externalArchivedCount = 0;
+        this.nextBeforeArchiveOffset = null;
     }
 
-    reset(allDetailedMessages = [], {externalArchivedCount = 0} = {}) {
+    reset(allDetailedMessages = [], {externalArchivedCount = 0, nextBeforeArchiveOffset = null} = {}) {
         for (const card of this.mountedCards) {
             releaseCardRuntimeReferences(card, {clearTimer: this._clearTimer});
         }
@@ -1327,6 +1331,7 @@ export class HistoryWindowController {
         this.windowEnd = total;
         this.compactedCount = 0;
         this.externalArchivedCount = Math.max(0, Number(externalArchivedCount) || 0);
+        this.nextBeforeArchiveOffset = nextBeforeArchiveOffset;
         this._enforceDataBudget();
         return {
             initialSlice: this.allMessages.slice(this.windowStart, this.windowEnd),
@@ -1339,7 +1344,11 @@ export class HistoryWindowController {
      * Prepends a page of older archived messages loaded from `archive.jsonl` into the front
      * of `allMessages` without losing current scroll window offsets (Stage R8).
      */
-    prependArchivedMessages(archivedDetailedMessages = [], {remainingOlderCount = null} = {}) {
+    prependArchivedMessages(archivedDetailedMessages = [], {
+        remainingExternalCount = null, remainingOlderCount = remainingExternalCount,
+        nextBeforeArchiveOffset = null,
+    } = {}) {
+        this.nextBeforeArchiveOffset = nextBeforeArchiveOffset;
         const list = Array.isArray(archivedDetailedMessages) ? archivedDetailedMessages : [];
         if (list.length === 0) {
             if (remainingOlderCount !== null) {
@@ -1385,18 +1394,17 @@ export class HistoryWindowController {
         if (this.windowStart <= 0) {
             return {slice: [], newWindowStart: this.windowStart, evictBottomCount: 0};
         }
-        const nextStart = Math.max(0, this.windowStart - this._pageSize);
+        // The committed window is contiguous: only cards *after* the live
+        // one may be evicted from the bottom. Shorten this prepend instead
+        // of destroying a streaming answer or exceeding the actor budget.
+        const protectedIndex = protectedCard ? this.mountedCards.indexOf(protectedCard) : -1;
+        const capacity = protectedIndex < 0 ? this._pageSize
+            : Math.max(0, this._maxMounted - protectedIndex - 1);
+        const nextStart = Math.max(0, this.windowStart - Math.min(this._pageSize, capacity));
         const slice = this.allMessages.slice(nextStart, this.windowStart);
         const projectedMounted = this.mountedCards.length + slice.length;
-        let evictBottomCount = Math.max(0, projectedMounted - this._maxMounted);
+        const evictBottomCount = Math.max(0, projectedMounted - this._maxMounted);
 
-        // Never evict a protected live streaming card from the bottom!
-        if (evictBottomCount > 0 && protectedCard) {
-            const maxSafeEvict = Math.max(0, this.mountedCards.indexOf(protectedCard));
-            if (this.mountedCards.includes(protectedCard)) {
-                evictBottomCount = Math.min(evictBottomCount, maxSafeEvict);
-            }
-        }
         return {
             slice,
             newWindowStart: nextStart,

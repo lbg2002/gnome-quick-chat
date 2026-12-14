@@ -498,8 +498,8 @@ export class OpenAIAdapter extends BaseBackendAdapter {
                     ? String(baseUrlOrRuntime.modelsUrl).trim()
                     : normalizeOpenAIEndpoint(cleanBaseUrl, '/models');
             }
-            if (apiKey !== undefined) {
-                this.updateApiKey(apiKey);
+            if (endpointChanged || apiKey !== undefined) {
+                this.updateApiKey(apiKey ?? '');
             }
             if (modelId !== undefined) {
                 const cleanModel = String(modelId || '').trim();
@@ -791,7 +791,8 @@ export class OpenAIAdapter extends BaseBackendAdapter {
             allowTruncate: allowPromptTruncate,
         });
         if (!initialBudgetCheck.ok) {
-            throw new Error(initialBudgetCheck.warning || '当前提问内容超出上下文预算');
+            return {disposition: 'rejected_budget', turnId: turnMeta.turnId,
+                error: initialBudgetCheck.warning || '当前提问内容超出上下文预算'};
         }
 
         const cancellable = new Gio.Cancellable();
@@ -823,18 +824,22 @@ export class OpenAIAdapter extends BaseBackendAdapter {
             initialPhase: 'connect',
         });
 
+        const generation = this._configGeneration;
+        const keyGeneration = this._apiKeyGeneration;
+        const endpoint = this._endpointKey;
         let modelId;
         try {
             modelId = await this._discoverModelIfNeeded(turn.cancellable);
+            if (generation !== this._configGeneration || keyGeneration !== this._apiKeyGeneration ||
+                endpoint !== this._endpointKey) throw new Error('模型或接口配置已改变，请重新发送');
             turn.selectedModelId = turn.modelId = modelId;
         } catch (err) {
             const cleanErr = redactSensitiveText(err?.message || String(err), {apiKey: this._runtime.apiKey});
-            this._turns.finalizeTurn(turn, {status: 'failed', errorText: cleanErr});
-            throw new Error(cleanErr);
+            return this.rejectBeforeSend(turn, cleanErr);
         }
 
         if (!this._turns.isCurrent(turn)) {
-            return {disposition: 'handled'};
+            return {disposition: 'cancelled', turnId: turn.id};
         }
 
         const modelMeta = this.getModelMetadata(modelId);
@@ -851,7 +856,7 @@ export class OpenAIAdapter extends BaseBackendAdapter {
         });
         if (!budgetCheck.ok) {
             const budgetErr = budgetCheck.warning || '当前提问内容超出模型上下文预算';
-            this._turns.finalizeTurn(turn, {status: 'failed', errorText: budgetErr});
+            this._turns.finalizeTurn(turn, {status: 'failed', errorText: budgetErr, emitEvents: false});
             return {
                 disposition: 'rejected_budget',
                 turnId: turn.id,
@@ -871,22 +876,18 @@ export class OpenAIAdapter extends BaseBackendAdapter {
         const effectiveUserMessageId = turnMeta.userMessageId || `u_${turn.id}`;
         const targetEndpoint = this._runtime?.baseUrl || '';
         const ctxCfg = this._getSessionContextConfig();
-        if (this._store?.appendMessage) {
-            await this._store.appendMessage(
-                {
-                    id: effectiveUserMessageId,
-                    turnId: turn.id,
-                    role: 'user',
-                    content: budgetCheck.promptText,
-                    endpoint: targetEndpoint,
-                    ...(turnMeta.displayUserText ? {displayText: turnMeta.displayUserText} : {}),
-                    ...(turnMeta.userCreatedAt ? {createdAt: turnMeta.userCreatedAt} : {}),
-                    ...(turnMeta.userTs ? {ts: turnMeta.userTs} : {}),
-                },
-                'openai',
-                ctxCfg
-            );
-        }
+        // Budget against a prospective record. A local refusal must never
+        // leave a phantom question in the next turn's context or on disk.
+        const candidate = {
+            id: effectiveUserMessageId,
+            turnId: turn.id,
+            role: 'user',
+            content: budgetCheck.promptText,
+            endpoint: targetEndpoint,
+            ...(turnMeta.displayUserText ? {displayText: turnMeta.displayUserText} : {}),
+            ...(turnMeta.userCreatedAt ? {createdAt: turnMeta.userCreatedAt} : {}),
+            ...(turnMeta.userTs ? {ts: turnMeta.userTs} : {}),
+        };
 
         const allowCrossAttachments = Boolean(this._config?.allowCrossContextAttachments);
         const privacyInspection = inspectCrossContextAttachmentPrivacy(this._store?.messages || [], {
@@ -903,7 +904,7 @@ export class OpenAIAdapter extends BaseBackendAdapter {
 
         let budgetedHistoryMessages;
         try {
-            budgetedHistoryMessages = buildBudgetedContextMessages(this._store?.messages || [], {
+            budgetedHistoryMessages = buildBudgetedContextMessages([...(this._store?.messages || []), candidate], {
                 maxMessages: 24,
                 maxChars: 28000,
                 systemPrompt,
@@ -918,7 +919,7 @@ export class OpenAIAdapter extends BaseBackendAdapter {
             });
         } catch (ctxErr) {
             const errMsg = ctxErr?.message || String(ctxErr);
-            this._turns.finalizeTurn(turn, {status: 'failed', errorText: errMsg});
+            this._turns.finalizeTurn(turn, {status: 'failed', errorText: errMsg, emitEvents: false});
             return {
                 disposition: 'rejected_budget',
                 turnId: turn.id,
@@ -943,8 +944,7 @@ export class OpenAIAdapter extends BaseBackendAdapter {
         const msg = Soup.Message.new('POST', chatUrl);
         if (!msg) {
             const err = new Error(`无效的 OpenAI 接口地址：${chatUrl}`);
-            this._turns.finalizeTurn(turn, {status: 'failed', errorText: err.message});
-            throw err;
+            return this.rejectBeforeSend(turn, err);
         }
 
         const linkedRequestCancel = createLinkedCancellable(turn.cancellable);
@@ -988,19 +988,6 @@ export class OpenAIAdapter extends BaseBackendAdapter {
                 message: endpointSecurity.warning,
             });
         }
-
-        this._turns.markStreaming(turn);
-        this._turns.emitForTurn(turn, {
-            type: 'message_start',
-            modelId,
-            contextWindowTokens: turn.contextWindowTokens || 0,
-            reasoningEffort: turn.reasoningEffort || '',
-            message: {role: 'assistant'},
-        });
-        turn.setWatchdogPhase?.(
-            resolvedTimeouts.connectTimeoutSec,
-            `连接 OpenAI 接口超时（${resolvedTimeouts.connectTimeoutSec}s）`
-        );
 
         let activeBaseStream = null;
         const closeOpenAIStream = () => {
@@ -1067,9 +1054,8 @@ export class OpenAIAdapter extends BaseBackendAdapter {
                 errorText: cleanError,
                 onPersistAssistant: m => this._store?.appendMessage(m, 'openai', persistCfg),
             });
-            if (finalStatus === 'completed') {
-                this._store?.markRemoteTurnSynced?.(this._store.revision);
-            }
+            // OpenAI chat completions are stateless: there is no native
+            // session acknowledgement to advance, even after a clean reply.
         };
 
         const applyParsedSseEvents = events => {
@@ -1102,7 +1088,7 @@ export class OpenAIAdapter extends BaseBackendAdapter {
             return true;
         };
 
-        this._httpSession.send_async(msg, GLib.PRIORITY_DEFAULT, linkedRequestCancel.cancellable, (sess, res) => {
+        const onResponse = (sess, res) => {
             let baseStream = null;
             try {
                 baseStream = sess.send_finish(res);
@@ -1306,7 +1292,27 @@ export class OpenAIAdapter extends BaseBackendAdapter {
                 });
             };
             readSseChunks();
+        };
+
+        try {
+            this._httpSession.send_async(msg, GLib.PRIORITY_DEFAULT, linkedRequestCancel.cancellable, onResponse);
+        } catch (error) {
+            closeOpenAIStream();
+            return this.rejectBeforeSend(turn, redactSensitiveText(error.message, {apiKey: this._runtime.apiKey}));
+        }
+        this.recordDispatch(turnMeta, turn, () => this._store?.appendMessage(candidate, 'openai', ctxCfg));
+        this._turns.markStreaming(turn);
+        this._turns.emitForTurn(turn, {
+            type: 'message_start',
+            modelId,
+            contextWindowTokens: turn.contextWindowTokens || 0,
+            reasoningEffort: turn.reasoningEffort || '',
+            message: {role: 'assistant'},
         });
+        turn.setWatchdogPhase?.(
+            resolvedTimeouts.connectTimeoutSec,
+            `连接 OpenAI 接口超时（${resolvedTimeouts.connectTimeoutSec}s）`
+        );
 
         return {disposition: 'streaming', turnId: turn.id};
     }

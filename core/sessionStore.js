@@ -30,6 +30,7 @@ import {
     formatSessionByteSize,
     importLegacyPiSessionWithIo,
     inspectSessionsWithIo,
+    storedSessionExistsWithIo,
     planSessionRetentionCleanup,
     resolvePreviousSessionId,
     resolveSafeSessionPaths,
@@ -448,14 +449,14 @@ function appendLineAsync(filePath, lineStr) {
     });
 }
 
-function listDirectoryAsync(dirPath) {
-    if (!dirPath || !GLib.file_test(dirPath, GLib.FileTest.IS_DIR)) {
+function listDirectoryAsync(dirPath, {strict = false, timestamps = false} = {}) {
+    if (!dirPath) {
         return Promise.resolve([]);
     }
     const gdir = Gio.File.new_for_path(dirPath);
-    return new Promise(resolve => {
+    return new Promise((resolve, reject) => {
         gdir.enumerate_children_async(
-            'standard::name,standard::type,standard::is-symlink',
+            'standard::name,standard::type,standard::is-symlink' + (timestamps ? ',time::modified,time::modified-usec' : ''),
             Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS,
             GLib.PRIORITY_DEFAULT,
             null,
@@ -463,8 +464,9 @@ function listDirectoryAsync(dirPath) {
                 let enumerator = null;
                 try {
                     enumerator = src.enumerate_children_finish(res);
-                } catch (_) {
-                    resolve([]);
+                } catch (err) {
+                    if (strict) reject(err);
+                    else resolve([]);
                     return;
                 }
                 const entries = [];
@@ -473,17 +475,23 @@ function listDirectoryAsync(dirPath) {
                         let infos = [];
                         try {
                             infos = en.next_files_finish(nRes) || [];
-                        } catch (_) {
+                        } catch (err) {
+                            if (strict) reject(err);
                             infos = [];
                         }
                         if (!infos.length) {
-                            try { en.close_async(GLib.PRIORITY_DEFAULT, null, () => {}); } catch (_) {}
+                            try { en.close_async(GLib.PRIORITY_DEFAULT, null, (src, res) => {
+                                try { src.close_finish(res); } catch (_) {}
+                            }); } catch (_) {}
                             resolve(entries);
                             return;
                         }
                         for (const info of infos) {
                             entries.push({
                                 name: info.get_name(),
+                                modified: timestamps ? info.get_attribute_uint64('time::modified') * 1e6 +
+                                    info.get_attribute_uint32('time::modified-usec') : 0,
+                                isRegular: info.get_file_type() === Gio.FileType.REGULAR,
                                 isDir: info.get_file_type() === Gio.FileType.DIRECTORY,
                                 isSymlink: Boolean(info.get_is_symlink?.()),
                             });
@@ -514,8 +522,44 @@ export function createGioSessionIo() {
         appendLine(filePath, lineStr) {
             return appendLineAsync(filePath, lineStr);
         },
-        listDir(dirPath) {
-            return listDirectoryAsync(dirPath);
+        listDir: listDirectoryAsync,
+        newId: () => GLib.uuid_string_random(),
+        pathType(path) {
+            return new Promise((resolve, reject) => {
+                Gio.File.new_for_path(path).query_info_async('standard::type,standard::is-symlink',
+                    Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, GLib.PRIORITY_DEFAULT, null, (src, res) => {
+                        try {
+                            const info = src.query_info_finish(res);
+                            resolve(!info.get_is_symlink() && info.get_file_type() === Gio.FileType.DIRECTORY
+                                ? 'directory' : 'other');
+                        } catch (err) {
+                            if (err.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) resolve('missing');
+                            else reject(err);
+                        }
+                    });
+            });
+        },
+        moveDirectory(from, to) {
+            return new Promise((resolve, reject) => {
+                Gio.File.new_for_path(from).move_async(Gio.File.new_for_path(to),
+                    Gio.FileCopyFlags.NO_FALLBACK_FOR_MOVE | Gio.FileCopyFlags.NOFOLLOW_SYMLINKS,
+                    GLib.PRIORITY_DEFAULT, null, null, (src, res) => {
+                        try {
+                            if (!src.move_finish(res)) throw new Error('移动会话失败');
+                            resolve();
+                        } catch (err) { reject(err); }
+                    });
+            });
+        },
+        trashDirectory(dir) {
+            return new Promise((resolve, reject) => {
+                Gio.File.new_for_path(dir).trash_async(GLib.PRIORITY_DEFAULT, null, (src, res) => {
+                    try {
+                        if (!src.trash_finish(res)) throw new Error('无法移至回收站');
+                        resolve();
+                    } catch (err) { reject(err); }
+                });
+            });
         },
         statBytes(filePath) {
             return new Promise(resolve => {
@@ -588,34 +632,65 @@ export function createGioSessionIo() {
 }
 
 export async function listStoredSessionsAsync(options = {}) {
-    const {sessionsRootDir = '', metadataOnly = false} = typeof options === 'string'
+    const {sessionsRootDir = '', metadataOnly = false, recentIds = [], onRecent,
+        canContinue = () => true, io = createGioSessionIo()} = typeof options === 'string'
         ? {sessionsRootDir: options} : options;
-    return inspectSessionsWithIo(sessionsRootDir || getSessionsDir(), createGioSessionIo(), {metadataOnly});
+    const root = sessionsRootDir || getSessionsDir();
+    let entries = null;
+    if (metadataOnly && onRecent) {
+        // The menu keeps a bounded index of IDs, not conversation text. Recheck
+        // each directory and metadata on demand. Cold starts select candidates
+        // by directory mtime; only the subsequent full pass can plan cleanup.
+        let candidates = [...new Set(recentIds)].slice(0, 8);
+        if (candidates.length < 6) {
+            entries = await io.listDir(root, {timestamps: true});
+            const dirs = entries.filter(e => e.isDir && !e.isSymlink)
+                .sort((a, b) => b.modified - a.modified);
+            candidates = [...new Set([...candidates, ...dirs.map(e => e.name)])].slice(0, 8);
+        }
+        const verified = [];
+        for (const id of candidates) {
+            if (!canContinue()) return [];
+            try {
+                if (await storedSessionExistsWithIo(root, id, io)) verified.push(id);
+            } catch (_) { /* damaged rows are not trusted */ }
+        }
+        const recent = await inspectSessionsWithIo(root, io, {
+            entries: verified, metadataOnly: true, recentOnly: true, canContinue,
+        });
+        if (!canContinue()) return [];
+        onRecent(recent);
+    }
+    return inspectSessionsWithIo(root, io, {metadataOnly, entries, canContinue});
 }
 
-export async function deleteStoredSessionAsync(sessionId, {sessionsRootDir = '', protectedIds = []} = {}) {
-    return deleteSessionDirectoryWithIo(
-        sessionsRootDir || getSessionsDir(),
-        sessionId,
-        createGioSessionIo(),
-        {protectedIds}
-    );
+export async function storedSessionExistsAsync(sessionId, sessionsRootDir = '') {
+    return storedSessionExistsWithIo(sessionsRootDir || getSessionsDir(), sessionId, createGioSessionIo());
+}
+
+export async function deleteStoredSessionAsync(sessionId, {sessionsRootDir = '', protectedIds = [], canDelete} = {}) {
+    return deleteSessionDirectoryWithIo(sessionsRootDir || getSessionsDir(), sessionId,
+        createGioSessionIo(), {protectedIds, canDelete});
 }
 
 export async function executeApprovedSessionCleanupAsync(candidateSessionIds = [], {
-    sessionsRootDir = '',
-    protectedIds = [],
+    sessionsRootDir = '', protectedIds = [], canDelete, io = createGioSessionIo(),
 } = {}) {
-    const io = createGioSessionIo();
     const root = sessionsRootDir || getSessionsDir();
     let deletedCount = 0;
+    let skippedCount = 0;
     const errors = [];
-    for (const sid of Array.isArray(candidateSessionIds) ? candidateSessionIds : []) {
-        const res = await deleteSessionDirectoryWithIo(root, sid, io, {protectedIds});
-        if (res.ok) deletedCount++;
-        else if (res.error) errors.push(res.error);
+    const recoveryPaths = [];
+    for (const sid of new Set(candidateSessionIds)) {
+        const res = await deleteSessionDirectoryWithIo(root, sid, io, {protectedIds, canDelete});
+        if (res.absent || res.skipped) skippedCount++;
+        else if (res.ok) deletedCount++;
+        else {
+            errors.push(res.error);
+            if (res.recoveryPath) recoveryPaths.push(res.recoveryPath);
+        }
     }
-    return {deletedCount, errors};
+    return {deletedCount, skippedCount, errors, recoveryPaths};
 }
 
 export async function exportSessionToPrivateFileAsync(messages, meta = {}, {
@@ -636,7 +711,7 @@ export async function exportSessionToPrivateFileAsync(messages, meta = {}, {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const shortId = String(sessionId || 'session').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 8) || 'session';
     const ext = format === 'json' ? 'json' : 'md';
-    const filePath = GLib.build_filenamev([exportsDir, `quick-chat-${stamp}-${shortId}.${ext}`]);
+    const filePath = GLib.build_filenamev([exportsDir, `quick-chat-${stamp}-${shortId}-${GLib.uuid_string_random()}.${ext}`]);
     await replaceFileAsync(filePath, formatted);
     return {
         filePath,

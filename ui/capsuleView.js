@@ -27,7 +27,7 @@ export class CapsuleView {
         this._copyButton = null;
         this._copyFeedbackId = 0;
         this._status = null;
-        this._buffer = '';
+        this._clearAnswerText();
         this._flushId = 0;
         this._request = null;
         this._pending = false;
@@ -51,8 +51,7 @@ export class CapsuleView {
             this.actor = this.entry = this._responseLabel = this._responseScroll = null;
             this._answerViewport = this._status = this._request = null;
             this._pending = false;
-            this._buffer = '';
-            this._buffer = '';
+            this._clearAnswerText();
         });
         const head = new St.BoxLayout({
             orientation: Clutter.Orientation.HORIZONTAL,
@@ -136,6 +135,7 @@ export class CapsuleView {
             if (!this.visible || !request || request.abortRequested || !this._onAbort) return;
             request.abortRequested = true;
             this._stopButton.reactive = false;
+            if (this._status) this._status.text = '正在停止…';
             if (!request.turnId) this.stopBeforeTurn();
             this._onAbort();
         });
@@ -241,16 +241,17 @@ export class CapsuleView {
 
     _resetCopyButton() {
         if (!this._copyButton) return;
-        this._copyButton.label = '复制';
+        this._copyButton.label = this._fullText === null ? '复制片段' : '复制';
+        this._copyButton.accessible_name = this._fullText === null ? '仅复制预览片段' : '复制回答';
         this._copyButton.remove_style_class_name('qc-copied');
     }
 
     _copyAnswer() {
-        const text = this._responseLabel?.text;
+        const text = (this._fullText ?? this._buffer).toWellFormed().replace(/\0/g, '\uFFFD');
         if (!this._copyButton || !text?.trim()) return;
         St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
         this._clearCopyFeedback();
-        this._copyButton.label = '✓ 已复制';
+        this._copyButton.label = this._fullText === null ? '已复制片段' : '✓ 已复制';
         this._copyButton.add_style_class_name('qc-copied');
         this._copyFeedbackId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1200, () => {
             this._copyFeedbackId = 0;
@@ -293,7 +294,9 @@ export class CapsuleView {
         if (!this.actor) this.build();
         if (!this.actor) return;
         // Clamp to the active monitor; no full-stage reactive surfaces.
-        const monitor = Main.layoutManager.primaryMonitor;
+        const layout = Main.layoutManager;
+        const index = global.display?.focus_window?.get_monitor?.();
+        const monitor = layout.monitors?.[index] ?? layout.currentMonitor ?? layout.primaryMonitor;
         if (monitor) {
             const width = Math.max(1, Math.min(590, monitor.width - 48));
             this.actor.set_width(width);
@@ -334,7 +337,7 @@ export class CapsuleView {
         this._clearCopyFeedback();
         this._lastMaxedTextLen = -1;
         this._followAnswer = true;
-        this._buffer = '';
+        this._clearAnswerText();
         this._flush();
         if (this._status) this._status.text = '正在思考 · 实时回答';
         this._responseScroll?.show();
@@ -382,7 +385,7 @@ export class CapsuleView {
         this._lastMaxedTextLen = -1;
         this._followAnswer = false;
         this._finishAnswer({focusEntry: false});
-        this._buffer = '';
+        this._clearAnswerText();
         this.entry?.set_text('');
         this._flush();
         if (this._status) this._status.text = '';
@@ -393,7 +396,14 @@ export class CapsuleView {
         if (!this._responseLabel || !this._answerViewport || this._disposed) return;
         const text = this._buffer.toWellFormed().replace(/\0/g, '\uFFFD');
         if (this._responseLabel.text !== text) this._responseLabel.text = text;
-        if (this._copyButton) this._copyButton.visible = Boolean(text.trim());
+        if (this._copyButton) {
+            this._copyButton.visible = Boolean(text.trim() || this._fullText?.length > text.length);
+            if (this._fragmentOnly !== (this._fullText === null)) {
+                this._fragmentOnly = this._fullText === null;
+                this._clearCopyFeedback(false);
+                this._resetCopyButton();
+            }
+        }
         if (text.length < this._lastMaxedTextLen) this._lastMaxedTextLen = -1;
 
         const viewport = this._answerViewport;
@@ -418,45 +428,75 @@ export class CapsuleView {
         });
     }
 
+    _clearAnswerText() {
+        this._buffer = '';
+        this._fullText = '';
+        this._incomplete = false;
+        this._failed = false;
+    }
+
+    _updateAnswer(text, replace = false) {
+        // Keep layout bounded. Retain one turn for copying, never an unbounded transcript.
+        const prior = replace ? '' : this._fullText;
+        this._fullText = prior !== null && prior.length + text.length <= 1024 * 1024
+            ? prior + text : null;
+        const next = replace ? text : this._buffer + text;
+        this._buffer = next.slice(-10000).replace(/^[\uDC00-\uDFFF]/, '');
+        // A sliding preview can reflow, but a capped viewport needn't be measured
+        // on every token. Reconcile once at settlement, replacement or reopen.
+        if (replace) this._lastMaxedTextLen = -1;
+        this._scheduleFlush();
+    }
+
+    recordFinalText(event, text) {
+        if (!this._pending || !event.turnId || event.turnId !== this._request?.turnId) return;
+        const error = event.message?.errorMessage;
+        this._failed = Boolean(error);
+        this._incomplete = Boolean(event.partial || event.message?.partial ||
+            (event.finishReason || event.message?.finishReason) === 'length');
+        if (text) this._updateAnswer(text, true);
+        else if (error && !this._buffer) this._updateAnswer(String(error).slice(0, 600), true);
+    }
+
     recordEvent(event) {
         if (!this._pending || !event?.turnId || this._request?.turnId !== event.turnId) return;
         if (event.type === 'message_update') {
             const delta = event.assistantMessageEvent;
-            if (delta?.type === 'text_delta' && delta.delta) {
-                const next = this._buffer + delta.delta;
-                // After the buffer slides, wrapping can shrink even at equal length.
-                if (next.length > 10000) this._lastMaxedTextLen = -1;
-                this._buffer = next.slice(-10000).replace(/^[\uDC00-\uDFFF]/, '');
-                this._scheduleFlush();
-            } else if (delta?.type === 'text_replace' && typeof delta.text === 'string') {
-                this._lastMaxedTextLen = -1;
-                this._buffer = delta.text.slice(-10000).replace(/^[\uDC00-\uDFFF]/, '');
-                this._scheduleFlush();
-            }
+            if (delta?.type === 'text_delta' && delta.delta) this._updateAnswer(delta.delta);
+            else if (delta?.type === 'text_replace' && typeof delta.text === 'string')
+                this._updateAnswer(delta.text, true);
         }
         if (event.type === 'turn_settled' || event.type === 'agent_settled' ||
             (event.type === 'agent_end' && event.willRetry === undefined)) {
+            const error = event.errorMessage || event.message?.errorMessage;
+            const cancelled = event.status === 'cancelled' || event.aborted;
+            const incomplete = event.partial || this._incomplete || event.finishReason === 'length';
+            const failed = error || this._failed || (event.status && event.status !== 'completed');
+            const status = cancelled ? '已停止'
+                : failed ? (this._buffer ? '回答中断 · 内容不完整' : '请求失败')
+                : incomplete ? '回答未完成 · 可展开查看'
+                : this._buffer.length < (this._fullText?.length ?? Infinity)
+                    ? '仅预览末尾 · 可展开查看' : '已完成 · Esc 收起';
+            if (!this._buffer && error) this._updateAnswer(String(error).slice(0, 600), true);
             this._finishAnswer();
+            this._lastMaxedTextLen = -1;
+            if (this._status) this._status.text = status;
             if (this.visible) this._flush();
-            if (this._status) {
-                this._status.text = event.status === 'completed' ? '已完成 · Esc 收起'
-                    : event.status === 'cancelled' ? '已停止'
-                    : '回答结束 · 可展开查看详情';
-            }
-            if (!this._buffer && (event.errorMessage || event.message?.errorMessage)) {
-                this._buffer = String(event.errorMessage || event.message.errorMessage).slice(0, 600);
-                if (this.visible) this._flush();
-            }
         }
     }
 
     fail(error) {
         const cancelled = this._request?.cancelled;
+        const hadAnswer = this._pending && Boolean(this._buffer);
+        if (!hadAnswer) {
+            this._clearAnswerText();
+            if (!cancelled) this._updateAnswer(String(error || '请求失败').slice(0, 600), true);
+        }
         this._finishAnswer();
         this._lastMaxedTextLen = -1;
-        this._buffer = cancelled ? '' : String(error || '请求失败').slice(0, 600);
         this._flush();
-        if (this._status) this._status.text = cancelled ? '已停止' : '请求失败';
+        if (this._status) this._status.text = cancelled ? '已停止'
+            : hadAnswer ? '回答中断 · 内容不完整' : '请求失败';
         this._responseScroll?.show();
     }
 

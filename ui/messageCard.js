@@ -406,7 +406,11 @@ export class MessageCardFactory {
             });
         };
 
-        if (this._isChatVisible()) {
+        if (options.deferHistoryBody) {
+            // Keep message identity, controls, and chronological ordering
+            // synchronous; ChatPanelView batches expensive history bodies.
+            card.historyBodyPending = true;
+        } else if (this._isChatVisible()) {
             card.flushRender(true);
         } else {
             this._onMarkBackgroundDirty();

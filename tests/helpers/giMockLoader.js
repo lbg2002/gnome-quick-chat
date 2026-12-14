@@ -1047,7 +1047,9 @@ export function registerGiMocks() {
             }),
         },
         BoxLayout: class extends MockActor {},
-        Button: class extends MockActor {},
+        Button: class extends MockActor {
+            connect(signal, fn) { this[signal] = fn; return 1; }
+        },
         Label: MockLabel,
         Entry: class {},
         ScrollView: class extends MockActor {},

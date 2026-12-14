@@ -70,6 +70,7 @@ export function sanitizeDiagnosticSnapshot(raw = {}, {homeDir = '', apiKey = ''}
         updatedAt: raw.updatedAt ? String(raw.updatedAt).slice(0, 40) : new Date().toISOString(),
         configuredBackend,
         effectiveBackend,
+        clientReady: typeof raw.clientReady === 'boolean' ? raw.clientReady : null,
         cliVersion: cliVersion || (effectiveBackend === 'openai' ? 'HTTP/SSE (Soup 3.0)' : '未获取'),
         activeProvider: activeProvider || (effectiveBackend === 'openai' ? '自定义端点' : '默认'),
         activeModel: activeModel || '默认（待首次解析）',

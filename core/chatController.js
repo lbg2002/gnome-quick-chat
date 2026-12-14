@@ -126,6 +126,9 @@ export class ChatController {
         if (revokeScopes) {
             this._client?.revokeApprovedScopes?.();
         }
+        // Discard a half-initialized client now, before the debounce can
+        // otherwise try to flush a store that has never finished loading.
+        if (!this._ready && !this._busy && this._connectCancellable) this.stopClient();
         this._needsReconnect = true;
         if (this._busy) return;
         if (this._cancelReconnectTimer) {

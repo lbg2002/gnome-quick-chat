@@ -8,6 +8,10 @@ export const RELEASE_SUMS_NAME = 'SHA256SUMS';
 export const MAX_RELEASE_RESPONSE_BYTES = 256 * 1024;
 export const MAX_ARCHIVE_BYTES = 16 * 1024 * 1024;
 
+export function parsePackageSourceSha(raw) {
+    return typeof raw === 'string' ? /^([0-9a-f]{40})\n?$/.exec(raw)?.[1] || '' : '';
+}
+
 export function parseSemver(raw) {
     const match = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(String(raw || '').trim());
     if (!match) return null;

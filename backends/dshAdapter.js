@@ -43,7 +43,8 @@ export class DshAdapter extends BaseBackendAdapter {
     async sendMessage({promptText, turnMeta = {}, workspace = '', sessionId = '',
         specialDirs = {}, timeouts = null, memoryContext = '', disableResume = false}) {
         const budgetCheck = preparePromptWithinBudget(promptText, {allowTruncate: false});
-        if (!budgetCheck.ok) throw new Error(budgetCheck.warning || '当前提问超过输入上限');
+        if (!budgetCheck.ok) return {disposition: 'rejected_budget', turnId: turnMeta.turnId,
+            error: budgetCheck.warning || '当前提问超过输入上限'};
 
         const turn = this._turns.beginTurn({
             replyMarker: turnMeta.replyMarker,
@@ -132,22 +133,14 @@ export class DshAdapter extends BaseBackendAdapter {
             if (model && cleanDshModelId(model)) {
                 turn.selectedModelId = turn.modelId = model;
             }
-        } catch (err) {
+        } catch (prepErr) {
             turn.tempFiles.splice(0).forEach(removeFileQuietly);
-            if (this._turns.isCurrent(turn)) {
-                this._store?.clearRemoteSessionId('prep_failed');
-                this._turns.finalizeTurn(turn, {
-                    status: turn.aborted ? 'cancelled' : 'failed',
-                    errorText: turn.aborted ? '' : err.message,
-                });
-            }
-            if (turn.aborted) return {disposition: 'cancelled', turnId: turn.id};
-            throw err;
+            return this.rejectBeforeSend(turn, prepErr);
         }
 
-        this.persistUserTurnRecord(turnMeta, turn, budgetCheck.promptText);
-
         return spawnManagedCliTurn({
+            onSpawned: () => this.recordDispatch(turnMeta, turn,
+                () => this.persistUserTurnRecord(turnMeta, turn, budgetCheck.promptText)),
             backend: 'dsh',
             runtime: this._runtime,
             config: this._config,

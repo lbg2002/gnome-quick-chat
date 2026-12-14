@@ -7,6 +7,10 @@ import {updateDisplayPreview, UI_BUFFER_CAPS} from '../core/renderScheduler.js';
 const V = Clutter.Orientation.VERTICAL;
 const H = Clutter.Orientation.HORIZONTAL;
 
+// Bound the live grid independently of the parser's 120-row copy window.
+const TABLE_PAGE_CELLS = 72;
+const MAX_RICH_BLOCKS = 64;
+const MAX_RICH_TABLES = 4;
 const MAX_CODE_BLOCK_DISPLAY_CHARS = 32768;
 
 export function createWrapLabel(text, styleClass, selectable = true) {
@@ -102,14 +106,41 @@ function formatCodeForDisplay(rawCode, expanded = false) {
 }
 
 function updateTableGrid(entry, block) {
-    const previous = entry.tableBlock;
     const count = block.headers.length;
+    const pageSize = Math.min(16, Math.floor(TABLE_PAGE_CELLS / count) - 1);
+    const pages = Math.max(1, Math.ceil(block.rows.length / pageSize));
+    const page = entry.page = Math.min(entry.page ?? 0, pages - 1);
+    const start = page * pageSize;
+    const rows = block.rows.slice(start, start + pageSize);
+    const previous = entry.visibleTable;
+    entry.visibleTable = {headers: block.headers, alignments: block.alignments, rows};
+    if (pages > 1 && !entry.pager) {
+        const button = (label, accessible, delta) => {
+            const btn = new St.Button({
+                label, accessible_name: accessible, style_class: 'qc-copy-btn',
+                can_focus: true, reactive: true,
+            });
+            btn.connect('clicked', () => {
+                entry.page = Math.max(0, entry.page + delta);
+                updateTableGrid(entry, entry.tableBlock);
+            });
+            entry.header.add_child(btn);
+            return btn;
+        };
+        entry.pager = [button('‹', '表格上一页', -1), button('›', '表格下一页', 1)];
+    }
+    if (entry.pager) {
+        for (const btn of entry.pager) btn.visible = pages > 1;
+        entry.pager[0].reactive = entry.pager[0].can_focus = page > 0;
+        entry.pager[1].reactive = entry.pager[1].can_focus = page < pages - 1;
+    }
     const wide = count >= 4;
     const sameSchema = previous && previous.headers.length === count &&
         previous.alignments.every((alignment, col) => alignment === block.alignments[col]);
+    const pageTitle = pages > 1 ? `表格 · ${page + 1}/${pages}` : `表格 · ${count} 列`;
     const titleText = block.truncatedRows > 0
-        ? `表格 · ${count} 列（仅展示前 ${block.rows.length} 行，完整内容请复制）`
-        : `表格 · ${count} 列`;
+        ? `${pageTitle}（仅展示前 ${block.rows.length} 行，完整内容请复制）`
+        : pageTitle;
     if (entry.title.text !== titleText) {
         entry.title.text = titleText;
     }
@@ -142,7 +173,7 @@ function updateTableGrid(entry, block) {
         entry.actor.add_child(entry.gridContainer);
     }
 
-    while (entry.cellActors.length > block.rows.length + 1) {
+    while (entry.cellActors.length > rows.length + 1) {
         for (const actor of entry.cellActors.pop()) actor.destroy();
     }
     const updateRow = (cells, oldCells, row) => {
@@ -171,13 +202,9 @@ function updateTableGrid(entry, block) {
         entry.cellActors[row] = actors;
     };
     updateRow(block.headers, sameSchema ? previous.headers : null, 0);
-    let firstChangedRow = 0;
-    if (sameSchema && previous.headers === block.headers && previous.rows.length >= 2) {
-        const lastImmutable = previous.rows.length - 2;
-        if (previous.rows[lastImmutable] === block.rows[lastImmutable]) firstChangedRow = lastImmutable + 1;
-    }
-    for (let row = firstChangedRow; row < block.rows.length; row++) {
-        updateRow(block.rows[row], sameSchema ? previous.rows[row] : null, row + 1);
+    // Bounded to one page; unchanged row objects return immediately.
+    for (let row = 0; row < rows.length; row++) {
+        updateRow(rows[row], sameSchema ? previous.rows[row] : null, row + 1);
     }
 }
 
@@ -189,7 +216,7 @@ function createTableEntry(block, onCreateCopyButton, readSource) {
         x_expand: true,
         y_align: Clutter.ActorAlign.CENTER,
     });
-    const entry = {type: 'table', actor, title};
+    const entry = {type: 'table', actor, title, header};
     header.add_child(title);
     header.add_child(onCreateCopyButton(() => readSource(entry, entry.rawText), '复制表格', '复制 Markdown 表格'));
     actor.add_child(header);
@@ -367,6 +394,14 @@ export function renderCardBodyIncremental(card, {
         return;
     }
 
+    // Once a dense preview falls back to source text, do not repeatedly
+    // rebuild rich actors for each additional token. Reconsider on replace.
+    if (st.denseSource && source.startsWith(st.denseSource)) {
+        renderPlainDisplay();
+        return;
+    }
+    st.denseSource = null;
+
     // 3. True Incremental Markdown mode
     if (st.mode !== 'markdown') {
         resetBody('markdown');
@@ -380,6 +415,15 @@ export function renderCardBodyIncremental(card, {
     st.parsedFinal = finalize;
     const blocks = parsed.blocks;
 
+    // A short answer may still contain hundreds of tiny tables or fences.
+    // Keep the entire source selectable/copyable instead of allocating one
+    // actor tree per block. Card-level copy still uses the original text.
+    if (blocks.length > MAX_RICH_BLOCKS ||
+        (blocks.length > MAX_RICH_TABLES && blocks.filter(b => b.type === 'table').length > MAX_RICH_TABLES)) {
+        st.denseSource = source;
+        renderPlainDisplay();
+        return;
+    }
     if (!blocks.length) {
         renderPlainDisplay();
         return;

@@ -152,10 +152,10 @@ test('R9.1: Post-discovery budget re-check rejects oversized prompt before Sessi
         assert.equal(res1.disposition, 'rejected_budget', 'Oversized prompt after /models discovery must be rejected');
         assert.equal(chatPayloads.length, 0, 'Must NOT send HTTP POST when post-discovery budget check fails');
         assert.equal(store.messages.length, 0, 'Must NOT append rejected oversized user message to SessionStore');
-        const settled1 = events.find(e => e.type === 'agent_settled');
-        assert.ok(settled1, 'Must emit agent_settled on budget rejection');
-        assert.equal(settled1.status, 'failed');
-        assert.match(settled1.errorMessage, /超过模型输入窗口上限|超出上下文窗口上限/);
+        assert.equal(turns.activeTurn, null);
+        assert.equal(events.some(e => ['agent_settled', 'message_start', 'message_end'].includes(e.type)),
+            false, 'Budget rejection is not a dispatched turn');
+        assert.match(res1.error, /超过模型输入窗口上限|超出上下文窗口上限/);
 
         // 2. Seed several older conversation turns in SessionStore so total history > 140 tokens,
         // then send a short current question. Verify older turns are trimmed while current question

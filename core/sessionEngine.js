@@ -44,6 +44,7 @@ const sharedSessionCoordinatorState = new Map();
 let nextSnapshotVersion = 0;
 
 const sessionHolders = new Map();
+const deletingSessions = new Set();
 const recordLineBytes = new WeakMap();
 const RECOVERY_BYTES = 64 * 1024 * 1024;
 const RECOVERY_LINES = 25000;
@@ -761,6 +762,7 @@ export class SessionStoreEngine {
         this._onSaveError = onSaveError;
         this._buildContextSignature = buildContextSignature;
         this._coordKey = `${this.rootDir}::${this.sessionId}`;
+        if (deletingSessions.has(this._coordKey)) throw new Error('会话正在移至回收站，请稍后重试');
         sessionHolders.set(this._coordKey, (sessionHolders.get(this._coordKey) || 0) + 1);
         this._hotBytes = 0;
         this._recoveryRequired = false;
@@ -1037,6 +1039,12 @@ export class SessionStoreEngine {
     set _archiveIndexVersion(version) {
         this._archiveVersion = version;
         this._archivePageSnapshots = new Map();
+    }
+
+    pinHistoryRead() {
+        if (this._released) throw new Error('会话存储实例已释放');
+        const unpin = pinCoordinatorOp(this._getOrCreateCoordinator());
+        return () => unpin(this._coordKey);
     }
 
     release() {
@@ -2714,13 +2722,13 @@ export class SessionStoreEngine {
             : (Number.isInteger(beforeIndex) && beforeIndex >= 0 ? beforeIndex : null);
 
         let endIdx = activeArchived.length;
-        if (effectiveOffset !== null) {
+        // Retention can shift offsets while the panel is open. The first
+        // already displayed ID is a stronger boundary when it is archived.
+        const anchor = beforeMessageId ? activeArchived.findIndex(m => m.id === beforeMessageId) : -1;
+        if (anchor >= 0) {
+            endIdx = anchor;
+        } else if (effectiveOffset !== null) {
             endIdx = Math.min(activeArchived.length, effectiveOffset);
-        } else if (beforeMessageId) {
-            const foundIdx = activeArchived.findIndex(m => m.id === beforeMessageId);
-            if (foundIdx >= 0) {
-                endIdx = foundIdx;
-            }
         } else if (Number(beforeRevision) > 0) {
             const cutoffRev = Number(beforeRevision);
             const firstAtOrAfter = activeArchived.findIndex(m => Number(m.revision || 0) >= cutoffRev);
@@ -3296,17 +3304,20 @@ function formatSessionPreview(text) {
     return clean.length > 28 ? `${clean.slice(0, 28)}…` : clean;
 }
 
-export async function inspectSessionsWithIo(sessionsRootDir, io, {metadataOnly = false} = {}) {
+export async function inspectSessionsWithIo(sessionsRootDir, io, {
+    metadataOnly = false, recentOnly = false, entries: knownEntries = null, canContinue = () => true,
+} = {}) {
     if (!sessionsRootDir || !io || typeof io.listDir !== 'function') return [];
     let entries = [];
     try {
-        entries = await io.listDir(sessionsRootDir);
+        entries = knownEntries ?? await io.listDir(sessionsRootDir);
     } catch (_) {
         return [];
     }
 
     const sessions = [];
     for (const entry of entries) {
+        if (!canContinue()) return [];
         const name = typeof entry === 'string' ? entry : String(entry?.name || '');
         const isDir = typeof entry === 'object' ? Boolean(entry?.isDir) : true;
         const isSymlink = typeof entry === 'object' ? Boolean(entry?.isSymlink) : false;
@@ -3329,7 +3340,7 @@ export async function inspectSessionsWithIo(sessionsRootDir, io, {metadataOnly =
         let useMetadataSnapshot = false;
 
         try {
-            if (await io.exists(paths.metaPath)) {
+            if (recentOnly || await io.exists(paths.metaPath)) {
                 const metaRaw = String((await io.readText(paths.metaPath, MAX_SESSION_META_BYTES)) || '');
                 metaBytes = UTF8_ENCODER.encode(metaRaw).byteLength;
                 totalBytes += metaBytes;
@@ -3351,7 +3362,8 @@ export async function inspectSessionsWithIo(sessionsRootDir, io, {metadataOnly =
             }
         } catch (_) {}
 
-        if (useMetadataSnapshot) {
+        if (recentOnly && !useMetadataSnapshot) continue;
+        if (useMetadataSnapshot && !recentOnly) {
             const statBytes = io.statBytes ?? io.sizeBytes;
             let jsonlFileBytes = 0;
             let archiveFileBytes = 0;
@@ -3550,50 +3562,81 @@ export function planSessionRetentionCleanup(sessions = [], {
 }
 
 /**
- * Safely deletes a single validated session directory inside `sessionsRootDir` (Stage F4).
+ * Notification lookup: query only the target directory, never read conversation text.
  */
+export async function storedSessionExistsWithIo(root, id, io) {
+    const paths = resolveSafeSessionPaths(root, id);
+    if (paths.sessionId !== id || deletingSessions.has(paths.rootDir + '::' + id)) return false;
+    return await io.pathType(paths.rootDir) === 'directory' && await io.pathType(paths.dir) === 'directory' &&
+        !deletingSessions.has(paths.rootDir + '::' + id);
+}
+
+// Never unlink individual records. Quarantine by a local rename, then move the
+// complete directory to desktop Trash. A rejected Trash operation is reversible.
 export async function deleteSessionDirectoryWithIo(sessionsRootDir, sessionId, io, {
-    protectedIds = [],
+    protectedIds = [], canDelete = () => true,
 } = {}) {
     let paths;
     try {
         paths = resolveSafeSessionPaths(sessionsRootDir, sessionId);
+        if (paths.sessionId !== sessionId) throw new Error('会话 ID 不匹配');
     } catch (err) {
         return {ok: false, error: err.message};
     }
-    if (Array.isArray(protectedIds) && protectedIds.includes(paths.sessionId)) {
-        return {ok: false, error: '不能在保护模式下删除当前正在运行的会话'};
-    }
-
-    const coordKey = `${paths.rootDir}::${paths.sessionId}`;
-    const pending = sharedSessionWriteChains.get(coordKey);
-    if (pending) {
-        try { await pending; } catch (_) {}
-    }
-    sharedSessionCoordinatorState.delete(coordKey);
-
-    const knownFiles = [
-        paths.jsonlPath,
-        `${paths.jsonlPath}.corrupt-backup`,
-        paths.metaPath,
-        paths.archivePath,
-        paths.rewoundPath,
-        paths.corruptPath,
-        paths.legacyPath,
-    ];
+    const key = paths.rootDir + '::' + sessionId;
+    const skip = error => ({ok: false, skipped: true, sessionId, error});
+    const blocked = () => protectedIds.includes(sessionId) || !canDelete(sessionId) || sessionHolders.has(key);
+    if (deletingSessions.has(key) || blocked()) return skip('会话正在使用或已受保护');
+    deletingSessions.add(key);
+    let staged = '';
     try {
-        for (const fp of knownFiles) {
-            await io.unlink?.(fp);
-        }
-        await io.rmdir?.(paths.dir);
-    } catch (err) {
-        return {
-            ok: false,
-            sessionId: paths.sessionId,
-            error: `删除会话未完成，请核查剩余文件：${err?.message || err}`,
+        const pending = sharedSessionWriteChains.get(key);
+        if (pending) await pending;
+        const coord = sharedSessionCoordinatorState.get(key);
+        if (blocked() || coord?.activeOps || coord?.failedWritesMap?.size || coord?.lastWriteError ||
+            coord?.archiveDisk?.pending?.size) return skip('会话正在使用或尚未保存');
+        const rootType = await io.pathType(paths.rootDir);
+        if (rootType === 'missing') return {ok: true, absent: true, sessionId};
+        if (rootType !== 'directory') throw new Error('会话根目录无效');
+        // A sibling legacy file cannot be included in the same atomic move.
+        if (await io.pathType(paths.legacyPath) !== 'missing') throw new Error('存在旧版会话文件，请先备份迁移');
+        const known = new Set(['messages.jsonl', 'messages.jsonl.corrupt-backup', 'meta.json',
+            'archive.jsonl', 'rewound.jsonl', 'corrupt.jsonl']);
+        const inspect = async dir => {
+            const type = await io.pathType(dir);
+            if (type === 'missing') return false;
+            if (type !== 'directory') throw new Error('会话目录无效');
+            for (const entry of await io.listDir(dir, {strict: true})) {
+                if (!known.has(entry.name) || !entry.isRegular || entry.isSymlink) {
+                    throw new Error('包含未知文件、链接或子目录，未清理');
+                }
+            }
+            return true;
         };
+        if (!await inspect(paths.dir)) return {ok: true, absent: true, sessionId};
+        if (blocked()) return skip('会话已受保护');
+        const dest = paths.rootDir + '/.qc-trash-' + sessionId + '-' + io.newId();
+        await io.moveDirectory(paths.dir, dest);
+        staged = dest;
+        if (!await inspect(staged)) throw new Error('隔离目录不可用');
+        if (blocked()) throw new Error('会话已受保护');
+        await io.trashDirectory(staged);
+        staged = '';
+        sharedSessionCoordinatorState.delete(key);
+        return {ok: true, sessionId};
+    } catch (err) {
+        if (staged) {
+            try {
+                await io.moveDirectory(staged, paths.dir);
+            } catch (rollbackError) {
+                return {ok: false, sessionId, recoveryPath: staged,
+                    error: '回滚失败，完整记录保留在 ' + staged + '：' + rollbackError.message};
+            }
+        }
+        return {ok: false, sessionId, error: '未清理会话：' + (err?.message || err)};
+    } finally {
+        deletingSessions.delete(key);
     }
-    return {ok: true, sessionId: paths.sessionId};
 }
 
 export async function importLegacyPiSessionWithIo({
