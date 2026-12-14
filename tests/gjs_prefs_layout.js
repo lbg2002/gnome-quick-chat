@@ -81,6 +81,9 @@ try {
         assert(min <= 480 && row.get_width() > 0 && row.get_width() <= longWidth,
             `row exceeds the width budget: minimum ${min}, allocated ${row.get_width()}`);
     }
+    for (const [kind, row] of Object.entries({action, expander, switchRow, spinRow})) {
+        print(`${kind}: title-lines=${row.get_title_lines()}, subtitle-lines=${row.get_subtitle_lines()}`);
+    }
     assert(action.get_title_lines() === 0 && expander.get_title_lines() === 0, 'titles can wrap');
     assert(action.get_subtitle_lines() === 0 && expander.get_subtitle_lines() === 0, 'subtitles can wrap');
     assert(switchRow.get_title_lines() === 0 && switchRow.get_subtitle_lines() === 0, 'switch row wraps');

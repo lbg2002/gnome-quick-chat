@@ -63,13 +63,29 @@ jobs:
           export QUICK_CHAT_TEST_ISOLATED=1 XDG_DATA_HOME="$HOME/data" XDG_RUNTIME_DIR="$HOME/runtime"
           mkdir -m 700 "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR"
           gjs -m tests/gjs_session_quarantine.js
-      - name: GTK and Adwaita preference layout on a private display
-        env:
-          GSETTINGS_BACKEND: memory
-          GDK_BACKEND: x11
-          GSK_RENDERER: cairo
-          GTK_A11Y: none
-        run: dbus-run-session -- xvfb-run -a gjs -m tests/gjs_prefs_layout.js
+      - name: GTK and Adwaita preference layout on Ubuntu 26.04 (private Xvfb)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Build from stdin: no checkout, token or test code in the networked apt layer.
+          docker build -t quick-chat-gtk:ubuntu-26.04 - <<'DOCKERFILE'
+          FROM ubuntu:26.04
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                gjs gir1.2-adw-1 gir1.2-gtk-4.0 xvfb xauth fonts-noto-cjk dbus-daemon dbus-bin \
+              && dbus-uuidgen --ensure && rm -rf /var/lib/apt/lists/*
+          DOCKERFILE
+          # Run the untrusted checkout unprivileged, offline and read-only.
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --user 65534:65534 \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/checkout,readonly" -w /checkout \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777 \
+            -e HOME=/tmp/home -e XDG_RUNTIME_DIR=/tmp/runtime -e LANG=C.UTF-8 \
+            -e GSETTINGS_BACKEND=memory -e GDK_BACKEND=x11 -e GSK_RENDERER=cairo -e GTK_A11Y=none \
+            quick-chat-gtk:ubuntu-26.04 sh -ec '
+              mkdir -m 700 "$HOME" "$XDG_RUNTIME_DIR"
+              dpkg-query -W gjs gir1.2-adw-1 gir1.2-gtk-4.0
+              dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24 -nolisten tcp" gjs -m tests/gjs_prefs_layout.js
+            '
       - name: Build and verify packages
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
