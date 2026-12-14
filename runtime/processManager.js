@@ -446,6 +446,7 @@ export function spawnManagedCliTurn({
     timeouts = null,
     streamLimits = null,
     conversationTransport = null,
+    onSpawned = null,
 }) {
     const launcher = new Gio.SubprocessLauncher({
         flags:
@@ -511,14 +512,31 @@ export function spawnManagedCliTurn({
         turn.processGroupId = verifiedIsolatedGroup ? rawPid : 0;
         turn.leaderStartTime = statAfterSpawn?.startTime || '';
     } catch (spawnErr) {
+        if (proc) {
+            // Spawn succeeded but setup failed: never imply a safe retry.
+            onSpawned?.();
+            store?.clearRemoteSessionId('setup_interrupted');
+            turns.finalizeTurn(turn, {
+                status: 'interrupted', errorText: spawnErr.message,
+                onTerminateProcess: p => terminateTurnProcess(turn, p),
+            });
+            proc.wait_async(null, (p, result) => {
+                try { p.wait_finish(result); } catch (_) {}
+                turnTempFiles.forEach(removeFileQuietly);
+            });
+            return Promise.resolve({disposition: 'interrupted', turnId: turn.id});
+        }
         store?.clearRemoteSessionId('spawn_failed');
         turns.finalizeTurn(turn, {
             status: 'failed',
             errorText: spawnErr.message,
+            emitEvents: false,
             onCleanupTempFiles: files => files.forEach(removeFileQuietly),
         });
-        return Promise.reject(spawnErr);
+        return Promise.resolve({disposition: 'rejected_before_send', turnId: turn.id, error: spawnErr.message});
     }
+    // The process now exists; all subsequent failures may involve side effects.
+    onSpawned?.();
 
     const stdinPipe = proc.get_stdin_pipe();
     if (keepStdinOpenForApproval || conversationTransport) {
@@ -638,6 +656,8 @@ export function spawnManagedCliTurn({
             exitCode,
             termSignal,
             sawDoneMarker: turn.sawDoneMarker,
+            incompleteOutput: leakedChildPipeDetected || !stdoutStream || monitor.jsonParseErrors > 0 ||
+                turn.textBudgetTruncated || turn.finishReason === 'length',
             turnError: turn.error,
             fatalError: monitor.fatalError,
             aborted: turn.aborted,
@@ -649,8 +669,8 @@ export function spawnManagedCliTurn({
         if (remoteId && outcome.status !== 'completed' && !turn.aborted && !turn.timedOut && !turn.text) {
             store?.clearRemoteSessionId('remote_resume_failed');
             finalErrorMessage = finalErrorMessage
-                ? `远端会话恢复失败（已重置为本地上下文，请重试）：${finalErrorMessage}`
-                : '远端会话恢复失败，已自动切换为本地历史上下文，请重新发送当前问题';
+                ? `远端会话状态不确定（已重置为本地上下文，请先核实执行结果）：${finalErrorMessage}`
+                : '远端会话状态不确定，已切换为本地历史上下文，请先核实执行结果';
         }
 
         // R2: Separate normal clean exit from forced termination so normal completion
@@ -674,7 +694,7 @@ export function spawnManagedCliTurn({
             onCleanupTempFiles: files => files.forEach(removeFileQuietly),
             onBeforeSettle: finalStatus => {
                 // R3: Advance remoteSyncedRevision ONLY when the backend protocol confirms clean completion!
-                if (finalStatus === 'completed') {
+                if (finalStatus === 'completed' && isCleanNormalCompletion) {
                     const confirmedRemoteId = turn.boundRemoteSessionId || store?.remoteSessionId || remoteId;
                     if (confirmedRemoteId) {
                         store?.confirmRemoteTurnSynced?.(confirmedRemoteId, backend, persistCfg);
@@ -709,10 +729,10 @@ export function spawnManagedCliTurn({
 
     proc.wait_async(null, (p, res) => {
         try {
-            p.wait_finish(res);
+            if (p.wait_finish(res) === false) throw new Error('CLI wait failed');
             if (p.get_if_exited()) exitCode = p.get_exit_status();
             if (p.get_if_signaled()) termSignal = p.get_term_sig();
-        } catch (_) {}
+        } catch (_) { exitCode = null; }
 
         for (const f of turnTempFiles) {
             removeFileQuietly(f);

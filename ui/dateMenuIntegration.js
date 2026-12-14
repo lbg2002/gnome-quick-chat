@@ -86,9 +86,31 @@ export class DateMenuIntegration {
         }
     }
 
+    fitDimensions(width, height) {
+        // DateMenu belongs to the panel monitor, not necessarily the focused window.
+        const layout = Main.layoutManager;
+        const monitor = layout.primaryMonitor;
+        if (!monitor) return {width, height};
+        const area = layout.getWorkAreaForMonitor?.(layout.primaryIndex) ?? monitor;
+        const mount = this._embedded;
+        let siblings = 0;
+        if (mount) {
+            for (const child of mount.columns.get_children()) {
+                if (child !== mount.slot && child.visible) siblings += Math.max(0, child.width || 0);
+            }
+        }
+        // Before first allocation the calendar has no width yet.
+        const reserve = mount ? Math.max(320, siblings) : 0;
+        return {
+            width: Math.min(width, Math.max(240, area.width - reserve - 64)),
+            height: Math.min(height, Math.max(120, area.height - (mount ? 128 : 248))),
+        };
+    }
+
     setDimensions(width, height) {
         if (!this._embedded) return false;
-        this._embedded.slot.set_size(width, height);
+        const {slot} = this._embedded;
+        if (slot.width !== width || slot.height !== height) slot.set_size(width, height);
         return true;
     }
 

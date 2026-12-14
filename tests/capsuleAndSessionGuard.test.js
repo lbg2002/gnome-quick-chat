@@ -689,7 +689,7 @@ test('GNOME 50 UI polish keeps shared DateMenu sizing, focus feedback, and unwra
 
     const chatPanel = source('ui/chatPanel.js');
     assert.doesNotMatch(chatPanel, /set_width\(160\)/);
-    assert.match(chatPanel, /applyDimensions\(\{shared = false\} = \{\}\)/);
+    assert.match(chatPanel, /applyDimensions\(\{shared = false, width = [^\n]+\n\s*height = [^\n]+\} = \{\}\)/);
     assert.match(chatPanel, /_createWrappingButton\(/);
     assert.match(chatPanel, /_onModelPickerToggled\(open\)/);
     assert.match(chatPanel, /this\.mountedCards\.length > 0/);
@@ -883,7 +883,7 @@ test('session refresh keeps previous recovery and recent rows route the selected
 
 test('Ctrl+K toggles the picker and Escape follows the menu and editing priority', () => {
     const Clutter = {
-        KEY_k: 1, KEY_Escape: 2, EVENT_STOP: true, EVENT_PROPAGATE: false,
+        KEY_k: 1, KEY_Escape: 2, KEY_Tab: 3, KEY_ISO_Left_Tab: 4, EVENT_STOP: true, EVENT_PROPAGATE: false,
         ModifierType: {CONTROL_MASK: 1, SHIFT_MASK: 2, MOD1_MASK: 4},
     };
     const Extension = loadClass('extension.js', 'QuickChat', {Extension: class {}, Clutter});
@@ -922,8 +922,16 @@ test('Ctrl+K toggles the picker and Escape follows the menu and editing priority
     ext._panel.isSlashMenuOpen = true;
     assert.equal(press(Clutter.KEY_k, 1), Clutter.EVENT_STOP);
     assert.equal(press(Clutter.KEY_Escape), Clutter.EVENT_STOP);
+    assert.deepEqual(calls.splice(0), ['slash']);
+    assert.equal(ext._panel.isSlashMenuOpen, false);
+    assert.equal(press(Clutter.KEY_Escape), Clutter.EVENT_STOP);
     assert.deepEqual(calls.splice(0), ['abort']);
-    assert.equal(ext._panel.isSlashMenuOpen, true);
+    ext._panel.isSlashMenuOpen = true;
+    ext._panel.acceptSlashSelection = () => calls.push('accept');
+    assert.equal(press(Clutter.KEY_ISO_Left_Tab, 2), Clutter.EVENT_PROPAGATE);
+    assert.equal(press(Clutter.KEY_Tab, 2), Clutter.EVENT_PROPAGATE);
+    assert.equal(press(Clutter.KEY_Tab), Clutter.EVENT_STOP);
+    assert.deepEqual(calls.splice(0), ['accept']);
     ext._chatController.busy = false;
     ext._modelPicker = ext._panel = null;
     assert.equal(press(Clutter.KEY_k, 1), Clutter.EVENT_PROPAGATE);
@@ -1133,4 +1141,136 @@ test('busy pulse and deferred card work follow DateMenu visibility and animation
     assert.equal(dot.opacity, 255);
     assert.equal(panel._statusDot, null);
     assert.doesNotThrow(() => panel.setStatusIndicator('ready', 'Disposed'));
+});
+
+test('capsule copies the full turn, caps preview measurements, reconciles final content and reports interruption', () => {
+    const f = actorFixture();
+    const Capsule = loadClass('ui/capsuleView.js', 'CapsuleView', f.native);
+    const view = new Capsule();
+    view.show();
+    view.beginAnswer();
+    view.trackTurn('long');
+    const send = delta => {
+        view.recordEvent({type: 'message_update', turnId: 'long',
+            assistantMessageEvent: {type: 'text_delta', delta}});
+        f.time.run();
+    };
+    const prefix = '开头😀' + '字'.repeat(12000);
+    send(prefix);
+    const measured = view._responseLabel.measurements;
+    for (let i = 0; i < 40; i++) send('续');
+    assert.equal(view._responseLabel.measurements, measured);
+    assert.equal(view._responseLabel.text.length, 10000);
+    view._copyButton.emit('clicked');
+    assert.equal(f.clipboard.at(-1).text, prefix + '续'.repeat(40));
+    view.recordFinalText({turnId: 'long'}, prefix + '终稿');
+    view.recordFinalText({turnId: 'old'}, '不应出现');
+    view.recordEvent({type: 'turn_settled', turnId: 'long', status: 'completed'});
+    assert.match(view._status.text, /预览/);
+    view._copyButton.emit('clicked');
+    assert.equal(f.clipboard.at(-1).text, prefix + '终稿');
+    view.beginAnswer();
+    view.trackTurn('long');
+    send('生成了一半');
+    view.recordEvent({type: 'turn_settled', turnId: 'long', errorMessage: '断连'});
+    assert.match(view._status.text, /中断/);
+    assert.equal(view._responseLabel.text, '生成了一半');
+    view.beginAnswer();
+    view.trackTurn('long');
+    send('a'.repeat(1024 * 1024 + 1));
+    assert.equal(view._copyButton.label, '复制片段');
+    view.recordEvent({type: 'turn_settled', turnId: 'long', status: 'completed', finishReason: 'length'});
+    assert.match(view._status.text, /未完成/);
+    view.reset();
+    assert.equal(view._fullText, '');
+    view.dispose();
+});
+
+test('focus-monitor capsule and DateMenu use separate work areas without overwriting preferred dimensions', () => {
+    const f = actorFixture({withDateMenu: true});
+    const layout = f.native.Main.layoutManager;
+    const side = {x: 1280, y: 0, width: 540, height: 900};
+    layout.monitors = [layout.primaryMonitor, side];
+    f.native.global.display = {focus_window: {get_monitor: () => 1}};
+    const Capsule = loadClass('ui/capsuleView.js', 'CapsuleView', f.native);
+    const view = new Capsule();
+    view.show();
+    assert.equal(view.actor.width, 492);
+    assert.deepEqual(view.actor.position, [1304, 90]);
+    view.dispose();
+    const Integration = loadClass('ui/dateMenuIntegration.js', 'DateMenuIntegration', f.native);
+    const integration = new Integration();
+    const wrapper = new f.Actor(), tabs = new f.Actor();
+    wrapper.add_child(tabs);
+    integration.mount(wrapper, tabs);
+    layout.getWorkAreaForMonitor = () => ({width: 880, height: 540});
+    f.calendar.width = 360;
+    assert.deepEqual(integration.fitDimensions(680, 640), {width: 456, height: 412});
+    layout.getWorkAreaForMonitor = () => ({width: 1920, height: 1080});
+    assert.deepEqual(integration.fitDimensions(680, 640), {width: 680, height: 640});
+    wrapper.destroy();
+});
+
+test('AI badge states differ without color and announce pending approvals independently', () => {
+    const f = roundTwoPanelFixture();
+    let busy = true;
+    const live = {toolNodes: []};
+    const panel = new f.Panel({isBusy: () => busy, getLiveCard: () => live});
+    panel._aiBadge = new f.Actor();
+    panel._aiTab = new f.Actor();
+    panel.updateAiTabBadge();
+    assert.equal(panel._aiBadge.text, '○');
+    assert.match(panel._aiTab.accessible_name, /生成/);
+    live.toolNodes.push({status: 'pending_approval'});
+    panel.updateAiTabBadge();
+    assert.equal(panel._aiBadge.text, '待审批');
+    assert.match(panel._aiTab.accessible_name, /审批/);
+    busy = false;
+    live.toolNodes = [];
+    panel.hasUnreadBackgroundReply = true;
+    panel.updateAiTabBadge();
+    assert.equal(panel._aiBadge.text, '●');
+    assert.match(panel._aiTab.accessible_name, /未读/);
+});
+
+test('model search focuses on open, ignores IME Escape, then returns focus to composer', () => {
+    const f = roundTwoPanelFixture();
+    const panel = new f.Panel({modelPicker: {toggle: () => panel._onModelPickerToggled(false)}});
+    const search = new f.native.St.Entry();
+    panel.entry = new f.native.St.Entry();
+    f.native.Clutter.EventType = {IM_PREEDIT: 1};
+    panel._bindPickerSearch(search);
+    panel._onModelPickerToggled(true);
+    const text = search.clutter_text;
+    assert.equal(f.stage.get_key_focus(), text);
+    const escape = () => text.emit('key-press-event', {get_key_symbol: () => f.native.Clutter.KEY_Escape});
+    text.emit('event', {type: () => 1, get_im_text: () => '随'});
+    escape();
+    assert.equal(f.stage.get_key_focus(), text);
+    text.emit('event', {type: () => 1, get_im_text: () => ''});
+    escape();
+    assert.equal(f.stage.get_key_focus(), panel.entry.clutter_text);
+});
+
+test('session menu preserves attachment entry points without waiting for the history scan', () => {
+    const f = roundTwoPanelFixture();
+    const actions = [];
+    const panel = new f.Panel({
+        onRefreshSessionMenuState: () => actions.push('refresh'),
+        onAttachFileButton: () => actions.push('file'),
+        onClipboardAsk: show => actions.push(['paste', show]),
+    });
+    panel.chatBox = new f.Actor();
+    panel._scrollStack = new f.Actor();
+    panel._buildSessionMenu();
+    for (const label of ['引用文件', '引用剪贴板']) {
+        panel.toggleSessionMenu(true);
+        assert.equal(panel._scrollStack.visible, false);
+        assert.equal(panel._sessionMenuScroll.visible, true);
+        const row = panel._sessionMenuScroll.children[0].children[0];
+        row.children.find(button => button.accessible_name === label).emit('clicked');
+        assert.equal(panel._sessionMenuScroll.visible, false);
+        assert.equal(panel._scrollStack.visible, true);
+    }
+    assert.deepEqual(actions, ['refresh', 'file', 'refresh', ['paste', false]]);
 });

@@ -7,6 +7,6 @@
   ],
   "settings-schema": "org.gnome.shell.extensions.quick-chat",
   "url": "https://github.com/lbg2002/gnome-quick-chat",
-  "version": 16,
-  "version-name": "0.3.13"
+  "version": 17,
+  "version-name": "0.3.14"
 }

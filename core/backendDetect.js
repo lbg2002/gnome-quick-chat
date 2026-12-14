@@ -1124,9 +1124,7 @@ export async function detectBackendSelectionAsync({
             const headPreload = new Map();
             const verPreload = new Map();
 
-            const preloadCandidate = async raw => {
-                const candidate = syncEnv.resolveCandidate(raw);
-                if (!candidate || headPreload.has(candidate)) return;
+            const preloadCandidate = async candidate => {
                 const head = await readFileHeadAsync(candidate, 2048, cancellable);
                 if (cancellable?.is_cancelled?.()) {
                     throw new Error('Backend detection cancelled');
@@ -1161,7 +1159,10 @@ export async function detectBackendSelectionAsync({
             if (zcodePath && configuredBackend !== 'codex') rawCandidates.add(zcodePath);
             if (codexPath && configuredBackend !== 'zcode') rawCandidates.add(codexPath);
 
-            await Promise.all(Array.from(rawCandidates).map(c => preloadCandidate(c)));
+            // A configured absolute path may also be discovered by name.
+            // Deduplicate before the first await, not after the header read.
+            const candidates = new Set(Array.from(rawCandidates, syncEnv.resolveCandidate).filter(Boolean));
+            await Promise.all(Array.from(candidates, preloadCandidate));
             if (cancellable?.is_cancelled?.()) {
                 throw new Error('Backend detection cancelled');
             }

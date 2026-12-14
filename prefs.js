@@ -17,6 +17,7 @@ import {
     migrateGSettingsIfNeeded,
     peekCachedBackendCatalog,
 } from './core/backendDetect.js';
+import {readFileBytesBoundedAsync} from './core/paths.js';
 import {getMemoryDirectory} from './core/markdownMemory.js';
 import {BackendRegistry} from './core/backendRegistry.js';
 import {compactNameCombo, compactPreferenceRow} from './ui/preferencesLayout.js';
@@ -65,6 +66,7 @@ import {
 } from './runtime/sseParser.js';
 import {
     RELEASE_PAGE,
+    parsePackageSourceSha,
 } from './core/updateManager.js';
 import {
     checkGitHubRelease,
@@ -90,6 +92,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
         const registry = new BackendRegistry(s);
         window.set_default_size(800, 750);
         window.add_css_class('qc-prefs');
+        let removeTypography = null;
         // Preferences are a separate GTK process, not the Shell renderer.
         // Scope typography to this window and use bounded two-line subtitles
         // rather than allowing verbose descriptions to widen the entire view.
@@ -108,10 +111,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
             Gtk.StyleContext.add_provider_for_display(
                 display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
             );
-            window.connect('close-request', () => {
-                Gtk.StyleContext.remove_provider_for_display(display, provider);
-                return false;
-            });
+            removeTypography = () => Gtk.StyleContext.remove_provider_for_display(display, provider);
         } catch (err) { console.warn('[Quick Chat] GTK typography fallback: ' + err.message); }
 
         const tuneRows = widget => {
@@ -171,6 +171,11 @@ export default class QuickChatPreferences extends ExtensionPreferences {
             description: '支持 ZCode、Codex、DeepSeek Harness (dsh) 和 OpenAI 兼容 API；不改动外部 CLI 全局配置。',
         });
         modelPage.add(backendGroup);
+
+        const runtimeRow = new Adw.ActionRow({
+            title: '最近运行状态', subtitle: '尚未收到随问的运行记录', use_markup: false,
+        });
+        backendGroup.add(runtimeRow);
 
         const backends = ['auto', 'zcode', 'codex', 'dsh', 'openai'];
         const backendNames = [
@@ -239,8 +244,11 @@ export default class QuickChatPreferences extends ExtensionPreferences {
         let pendingSaveEndpointUrl = '';
         let pendingSaveKeyDraft = '';
         let latestApiKeyDraft = '';
+        let secretDraftReady = false;
         let activeSecretEndpointSlot = normalizeEndpointKeyIdentity(getStr('openai-base-url', ''));
-        let closingAfterFlush = false;
+        const failedSecrets = new Map();
+        let waitingForSecrets = false;
+        let secretDialog = null;
         let activeModelsCancellable = null;
 
         const syncEndpointSecurityBanner = () => {
@@ -258,33 +266,59 @@ export default class QuickChatPreferences extends ExtensionPreferences {
             }
         };
 
-        const flushPendingDebouncedSave = () => {
-            if (!secretSaveTimer) return null;
-            try { GLib.source_remove(secretSaveTimer); } catch (_) {}
-            secretSaveTimer = 0;
-            const targetUrl = pendingSaveEndpointUrl;
-            const targetDraft = pendingSaveKeyDraft;
-            return secretQueue.enqueue(async () => {
-                const res = await storeOpenAIApiKey(s, targetDraft, targetUrl);
-                if (normalizeEndpointKeyIdentity(getStr('openai-base-url', '')) === normalizeEndpointKeyIdentity(targetUrl)) {
-                    if (!res.ok) {
-                        secretStatusRow.subtitle = `❌ ${res.error || '密钥操作失败'}`;
-                    } else if (res.warning) {
-                        secretStatusRow.subtitle = `⚠️ ${res.warning}`;
-                    } else if (res.storage === 'keyring') {
-                        secretStatusRow.subtitle = '✓ 已加密保存在 GNOME Keyring（仅绑定当前接口地址）';
-                    } else if (!targetDraft) {
-                        secretStatusRow.subtitle = '当前接口未保存密钥';
+        // Retain a failed operation only until it succeeds, is superseded at
+        // the same endpoint, or the user explicitly leaves without retrying.
+        const writeSecret = (targetUrl, draft, clear = false) => {
+            const slot = normalizeEndpointKeyIdentity(targetUrl);
+            return secretQueue.enqueue(async version => {
+                let res;
+                try {
+                    res = clear ? await clearOpenAIApiKey(s, targetUrl)
+                        : await storeOpenAIApiKey(s, draft, targetUrl);
+                } catch (_) {
+                    res = {ok: false, error: '系统密钥环操作失败'};
+                }
+                if (!res.ok || res.persisted === false || res.storage === 'memory') {
+                    failedSecrets.set(slot, {targetUrl, draft, clear});
+                } else {
+                    failedSecrets.delete(slot);
+                }
+                if (secretQueue.editVersion !== version ||
+                    normalizeEndpointKeyIdentity(getStr('openai-base-url', '')) !== slot) return res;
+                if (!res.ok) {
+                    secretStatusRow.subtitle = '密钥操作失败：' + redactSensitiveText(res.error || '请检查系统密钥环');
+                } else if (res.warning) {
+                    secretStatusRow.subtitle = '⚠️ ' + res.warning;
+                } else if (clear || !draft) {
+                    if (clear) {
+                        secretDraftReady = true;
+                        latestApiKeyDraft = '';
+                        syncingSecret = true;
+                        apiKeyRow.text = '';
+                        syncingSecret = false;
                     }
+                    secretStatusRow.subtitle = res.removedFromKeyring
+                        ? '✓ 已从系统密钥环彻底删除当前接口密钥' : '✓ 当前接口已无保存的密钥';
+                } else if (res.storage === 'keyring') {
+                    secretStatusRow.subtitle = '✓ 已加密保存在 GNOME Keyring（仅绑定当前接口地址）';
                 }
                 return res;
             });
         };
 
+        const flushPendingDebouncedSave = () => {
+            if (!secretSaveTimer) return null;
+            try { GLib.source_remove(secretSaveTimer); } catch (_) {}
+            secretSaveTimer = 0;
+            return writeSecret(pendingSaveEndpointUrl, pendingSaveKeyDraft);
+        };
+
         const loadSecretForCurrentEndpoint = () => {
             const curUrl = getStr('openai-base-url', '').trim();
             activeSecretEndpointSlot = normalizeEndpointKeyIdentity(curUrl);
+            secretQueue.bumpEditVersion();
             const loadToken = secretQueue.beginLoad(curUrl);
+            secretDraftReady = false;
 
             // Immediately clear UI draft before async lookup so switching Base URL NEVER retains or leaks old host's key!
             syncingSecret = true;
@@ -296,6 +330,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
                 if (!secretQueue.shouldApplyLoad(loadToken, getStr('openai-base-url', '').trim())) {
                     return;
                 }
+                secretDraftReady = true;
                 latestApiKeyDraft = info.apiKey || '';
                 syncingSecret = true;
                 apiKeyRow.text = latestApiKeyDraft;
@@ -313,6 +348,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
                     secretStatusRow.subtitle = '当前接口尚未配置密钥（本地免鉴权服务可留空）';
                 }
             }).catch(err => {
+                if (!secretQueue.shouldApplyLoad(loadToken, getStr('openai-base-url', '').trim())) return;
                 syncingSecret = false;
                 secretStatusRow.subtitle = `⚠️ 读取密钥环状态异常：${redactSensitiveText(err?.message || String(err))}`;
             });
@@ -325,24 +361,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
             }
             const curUrl = getStr('openai-base-url', '').trim();
             secretStatusRow.subtitle = '正在清除当前接口密钥…';
-            secretQueue.enqueue(async () => {
-                const res = await clearOpenAIApiKey(s, curUrl);
-                if (!res.ok) {
-                    // Never pretend deletion succeeded when Keyring rejected clear!
-                    secretStatusRow.subtitle = `❌ ${res.error || '系统密钥环删除失败，请检查密钥环锁定状态'}`;
-                    return res;
-                }
-                if (normalizeEndpointKeyIdentity(getStr('openai-base-url', '').trim()) === normalizeEndpointKeyIdentity(curUrl)) {
-                    latestApiKeyDraft = '';
-                    syncingSecret = true;
-                    apiKeyRow.text = '';
-                    syncingSecret = false;
-                    secretStatusRow.subtitle = res.removedFromKeyring
-                        ? '✓ 已从系统密钥环彻底删除当前接口密钥'
-                        : '✓ 当前接口已无保存的密钥';
-                }
-                return res;
-            });
+            writeSecret(curUrl, '', true);
         };
 
         syncEndpointSecurityBanner();
@@ -350,6 +369,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
 
         apiKeyRow.connect('notify::text', () => {
             if (syncingSecret) return;
+            secretDraftReady = true;
             latestApiKeyDraft = apiKeyRow.text.trim();
             pendingSaveEndpointUrl = getStr('openai-base-url', '').trim();
             pendingSaveKeyDraft = latestApiKeyDraft;
@@ -360,23 +380,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
             }
             secretSaveTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 320, () => {
                 secretSaveTimer = 0;
-                const targetUrl = pendingSaveEndpointUrl;
-                const targetDraft = pendingSaveKeyDraft;
-                secretQueue.enqueue(async () => {
-                    const res = await storeOpenAIApiKey(s, targetDraft, targetUrl);
-                    if (normalizeEndpointKeyIdentity(getStr('openai-base-url', '')) === normalizeEndpointKeyIdentity(targetUrl)) {
-                        if (!res.ok) {
-                            secretStatusRow.subtitle = `❌ ${res.error || '密钥保存失败'}`;
-                        } else if (res.warning) {
-                            secretStatusRow.subtitle = `⚠️ ${res.warning}`;
-                        } else if (res.storage === 'keyring') {
-                            secretStatusRow.subtitle = '✓ 已加密保存在 GNOME Keyring（仅绑定当前接口地址）';
-                        } else if (!targetDraft) {
-                            secretStatusRow.subtitle = '✓ 当前接口密钥已清空';
-                        }
-                    }
-                    return res;
-                });
+                writeSecret(pendingSaveEndpointUrl, pendingSaveKeyDraft);
                 return GLib.SOURCE_REMOVE;
             });
         });
@@ -385,6 +389,42 @@ export default class QuickChatPreferences extends ExtensionPreferences {
         let diagCopyResetTimer = 0;
 
         window.connect('close-request', () => {
+            if (waitingForSecrets || secretDialog) return true;
+            flushPendingDebouncedSave();
+            if (secretQueue.hasPendingWrites) {
+                waitingForSecrets = true;
+                secretStatusRow.subtitle = '正在完成密钥安全保存…';
+                // Re-enter the guard: an edit can arrive while the keyring is unlocked.
+                secretQueue.flush().then(() => {
+                    waitingForSecrets = false;
+                    window.close();
+                });
+                return true;
+            }
+            if (failedSecrets.size) {
+                const dialog = secretDialog = new Adw.AlertDialog({
+                    heading: '密钥更改尚未保存',
+                    body: `有 ${failedSecrets.size} 个接口的密钥未能持久保存或清除。关闭后可能需要重新输入，原密钥也可能仍在密钥环中。`,
+                });
+                dialog.add_response('stay', '返回设置');
+                dialog.add_response('discard', '仍然关闭');
+                dialog.add_response('retry', '重试');
+                dialog.set_default_response('retry');
+                dialog.set_close_response('stay');
+                dialog.connect('response', (_, response) => {
+                    secretDialog = null;
+                    if (response === 'retry') {
+                        for (const op of failedSecrets.values())
+                            writeSecret(op.targetUrl, op.draft, op.clear);
+                    } else if (response === 'discard') {
+                        failedSecrets.clear();
+                    } else return;
+                    window.close();
+                });
+                dialog.present(window);
+                return true;
+            }
+            removeTypography?.();
             try { activeModelsCancellable?.cancel?.(); } catch (_) {}
             if (diagCopyResetTimer) {
                 try { GLib.source_remove(diagCopyResetTimer); } catch (_) {}
@@ -393,18 +433,6 @@ export default class QuickChatPreferences extends ExtensionPreferences {
             while (prefsSignalIds.length > 0) {
                 const sid = prefsSignalIds.pop();
                 try { s.disconnect(sid); } catch (_) {}
-            }
-            if (closingAfterFlush) {
-                return false;
-            }
-            flushPendingDebouncedSave();
-            if (secretQueue.hasPendingWrites) {
-                secretStatusRow.subtitle = '正在完成密钥安全保存…';
-                secretQueue.flush().finally(() => {
-                    closingAfterFlush = true;
-                    try { window.close(); } catch (_) {}
-                });
-                return true;
             }
             return false;
         });
@@ -752,7 +780,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
 
         const widthRow = new Adw.SpinRow({
             title: '面板宽度 (px)',
-            subtitle: '通知和随问共用左侧面板宽度',
+            subtitle: '通知和随问共用；空间不足时自动缩窄',
             adjustment: new Gtk.Adjustment({
                 lower: 340,
                 upper: 680,
@@ -768,7 +796,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
 
         const heightRow = new Adw.SpinRow({
             title: '面板高度 (px)',
-            subtitle: '通知和随问共用左侧面板高度',
+            subtitle: '通知和随问共用；空间不足时自动缩短',
             adjustment: new Gtk.Adjustment({
                 lower: 280,
                 upper: 640,
@@ -900,6 +928,10 @@ export default class QuickChatPreferences extends ExtensionPreferences {
             agentGroup.add(modelRoutingRow);
         }
 
+        const environmentGroup = new Adw.PreferencesGroup({
+            title: '运行环境与自动探测',
+            description: '仅在需要指定程序位置或切换工作目录时修改。',
+        });
         const zcodePathRow = new Adw.EntryRow({
             title: 'ZCode CLI 路径 (留空自动探测)',
         });
@@ -912,7 +944,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
             registry.bumpGeneration();
             rebuildProviderAndModelUi();
         });
-        agentGroup.add(zcodePathRow);
+        environmentGroup.add(zcodePathRow);
 
         const codexPathRow = new Adw.EntryRow({
             title: 'Codex CLI 路径 (留空自动探测)',
@@ -926,7 +958,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
             registry.bumpGeneration();
             rebuildProviderAndModelUi();
         });
-        agentGroup.add(codexPathRow);
+        environmentGroup.add(codexPathRow);
 
         const dshPathRow = new Adw.EntryRow({
             title: 'DeepSeek Harness CLI 路径 (留空自动探测 dsh)',
@@ -940,7 +972,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
             registry.bumpGeneration();
             rebuildProviderAndModelUi();
         });
-        agentGroup.add(dshPathRow);
+        environmentGroup.add(dshPathRow);
 
 
         let syncingWorkspace = false;
@@ -961,7 +993,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
         workspaceRow.add_suffix(makeResetButton('恢复默认主目录', () => {
             workspaceRow.text = '';
         }));
-        agentGroup.add(workspaceRow);
+        environmentGroup.add(workspaceRow);
 
         // --- Editable, multi-line agent persona (does not change executable authority) ---
         const personaRow = new Adw.ActionRow({
@@ -1298,7 +1330,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
         // Page 3: 紧凑诊断页 (Stage F7 · Redacted Runtime Diagnostics)
         // =====================================================================
         const diagPage = new Adw.PreferencesPage({
-            title: '诊断',
+            title: '高级与诊断',
             icon_name: 'utilities-terminal-symbolic',
         });
         window.add(diagPage);
@@ -1308,6 +1340,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
             description: '汇总后端引擎版本、实际生效模型、权限边界、桥接握手与会话保存状态。复制报告时自动脱敏（绝不包含对话正文、API Key 或主目录用户名）。',
         });
         diagPage.add(diagGroup);
+        diagPage.add(environmentGroup);
 
         const copyDiagBtn = new Gtk.Button({
             valign: Gtk.Align.CENTER,
@@ -1334,7 +1367,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
         diagGroup.add(diagConnRow);
         diagGroup.add(diagSessionRow);
 
-        const buildCurrentDiagnosticSnapshot = () => {
+        const buildCurrentDiagnosticSnapshot = ({updateSummary = false} = {}) => {
             const homeDir = GLib.get_home_dir() || '';
             const stored = hasKey('last-diagnostic-json')
                 ? parseStoredDiagnosticSnapshot(getStr('last-diagnostic-json', ''), {homeDir})
@@ -1347,16 +1380,30 @@ export default class QuickChatPreferences extends ExtensionPreferences {
             const caps = getBackendCapabilities(eff);
             const sec = eff === 'openai' ? inspectEndpointSecurity(getStr('openai-base-url', '')) : {warning: ''};
             const storedMatchesBackend = Boolean(stored && stored.effectiveBackend === eff);
+            if (updateSummary) {
+                // Diagnostics cross a process boundary. Never infer a successful
+                // live connection from the absence of an error in an old snapshot.
+                const status = !sel.available ? '不可用'
+                    : !storedMatchesBackend ? '连接待验证'
+                    : stored.lastConnectionError !== '无' ? '最近运行异常'
+                    : stored.clientReady === true ? '最近客户端已就绪'
+                    : stored.clientReady === false ? '最近客户端未就绪' : '连接待验证';
+                runtimeRow.title = `${eff} · ${status}`;
+                runtimeRow.subtitle = storedMatchesBackend
+                    ? `最近生效：${stored.activeModel} · ${stored.updatedAt}`
+                    : `已选：${profile.model || '后端默认'} · 生效模型待确认`;
+            }
 
             return sanitizeDiagnosticSnapshot({
                 updatedAt: stored?.updatedAt || new Date().toISOString(),
                 configuredBackend: configured,
                 effectiveBackend: eff,
+                clientReady: storedMatchesBackend ? stored.clientReady : null,
                 cliVersion: storedMatchesBackend
                     ? stored.cliVersion
                     : (eff === 'openai' ? 'HTTP/SSE (Soup 3.0)' : (sel.binaryPath ? `${eff} (${sel.binaryPath})` : '待运行探测')),
-                activeProvider: profile.provider || (storedMatchesBackend ? stored.activeProvider : '') || (eff === 'openai' ? '自定义端点' : '默认'),
-                activeModel: profile.model || (storedMatchesBackend ? stored.activeModel : '') || '默认（由后端自动决定）',
+                activeProvider: (storedMatchesBackend ? stored.activeProvider : '') || profile.provider || (eff === 'openai' ? '自定义端点' : '默认'),
+                activeModel: (storedMatchesBackend ? stored.activeModel : '') || profile.model || '默认（由后端自动决定）',
                 effectiveMode: modeInfo.effectiveMode,
                 capabilitySummary: formatCapabilitiesLine(caps, modeInfo.effectiveMode),
                 bridgeHandshake: eff === 'zcode'
@@ -1375,7 +1422,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
         };
 
         const syncDiagnosticsUi = () => {
-            const snap = buildCurrentDiagnosticSnapshot();
+            const snap = buildCurrentDiagnosticSnapshot({updateSummary: true});
             diagBackendRow.subtitle = `配置: ${snap.configuredBackend} → 实际: ${snap.effectiveBackend} · 版本: ${snap.cliVersion}`;
             diagModelRow.subtitle = `模型: ${snap.activeModel} · Provider: ${snap.activeProvider}`;
             diagCapsRow.subtitle = snap.capabilitySummary;
@@ -1436,6 +1483,15 @@ export default class QuickChatPreferences extends ExtensionPreferences {
             subtitle: `v${currentVersion} · GNOME Shell 50`,
         });
         updateGroup.add(versionRow);
+        const sourceRead = new Gio.Cancellable();
+        const sourceFile = this.dir?.get_child('SOURCE_SHA')?.get_path();
+        if (sourceFile) {
+            readFileBytesBoundedAsync(sourceFile, 41, sourceRead, {rejectSymlinks: true}).then(({bytes}) => {
+                if (!bytes || sourceRead.is_cancelled()) return;
+                const sha = parsePackageSourceSha(new TextDecoder().decode(bytes));
+                if (sha) versionRow.subtitle += ' · 构建提交 ' + sha.slice(0, 12);
+            }).catch(() => {}); // Source installs have no package stamp.
+        }
 
         const mode = getInstalledExtensionMode();
         const modeLabels = {
@@ -1503,6 +1559,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
         let updating = false;
         let releaseCancellable = null;
         window.connect('close-request', () => {
+            sourceRead.cancel();
             try { releaseCancellable?.cancel(); } catch (_) {}
             return false;
         });
@@ -1895,18 +1952,34 @@ export default class QuickChatPreferences extends ExtensionPreferences {
 
             invalidateBackendDetectionCaches();
             const eff = getEffectiveBackend();
-            currentCatalog = await loadLocalBackendCatalogAsync(eff, {
-                    forceRefresh: true, dshPath: getStr('dsh-path', ''), cancellable: reqCancellable,
-                });
-
+            const isApi = eff === 'openai' || eff === 'unconfigured';
+            const endpointSnapshot = getStr('openai-base-url', '').trim();
+            const secretVersion = secretQueue.editVersion;
+            const current = () => reqGen === modelsRefreshGeneration &&
+                configGenSnapshot === registry.generation && !reqCancellable.is_cancelled() &&
+                (!isApi || (getStr('openai-base-url', '').trim() === endpointSnapshot &&
+                    normalizeEndpointKeyIdentity(endpointSnapshot) === activeSecretEndpointSlot &&
+                    secretVersion === secretQueue.editVersion));
+            let catalog;
             let targetBaseUrl = '';
             let targetApiKey = '';
             let targetProviderObj = null;
-
-            if (eff === 'openai' || eff === 'unconfigured') {
-                targetBaseUrl = getStr('openai-base-url', '').trim();
-                targetApiKey = latestApiKeyDraft || (await loadOpenAIApiKey(s, targetBaseUrl));
-            } else {
+            try {
+                catalog = await loadLocalBackendCatalogAsync(eff, {
+                    forceRefresh: true, dshPath: getStr('dsh-path', ''), cancellable: reqCancellable,
+                });
+                if (!current()) return;
+                if (isApi) {
+                    targetBaseUrl = endpointSnapshot;
+                    targetApiKey = secretDraftReady ? latestApiKeyDraft : await loadOpenAIApiKey(s, targetBaseUrl);
+                }
+            } catch (_) {
+                if (current()) catalogGroup.description = '读取模型配置失败，请检查配置后重试';
+                return;
+            }
+            if (!current()) return;
+            currentCatalog = catalog;
+            if (!isApi) {
                 const curProv = getActiveProvider(eff);
                 targetProviderObj = (curProv && currentCatalog.providers.find(p => p.id === curProv))
                     || currentCatalog.providers.find(p => p.baseUrl);
@@ -1974,6 +2047,10 @@ export default class QuickChatPreferences extends ExtensionPreferences {
                     }
                     refreshBtn.sensitive = true;
                     refreshBtnContent.label = '查询 / 刷新模型';
+                    if (!current()) {
+                        catalogGroup.description = '配置已改变，请重新查询模型';
+                        return;
+                    }
                     const preferred = eff === 'openai' || eff === 'unconfigured'
                         ? getStr('openai-model', '').trim()
                         : getActiveModel(eff);

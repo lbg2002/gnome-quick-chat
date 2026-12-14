@@ -19,6 +19,14 @@ assert meta.get('uuid')=='quick-chat@lbg2002.github.io'
 print(v)
 PY
 )"
+# Only a verified checkout explicitly requested by release CI carries a
+# source identity. Local builds from files/dirty checkouts remain unstamped.
+source_sha="${QUICK_CHAT_SOURCE_SHA:-}"
+if [[ -n "$source_sha" ]]; then
+    [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid source SHA' >&2; exit 1; }
+    [[ "$(git rev-parse HEAD)" == "$source_sha" ]] || { echo 'Source SHA differs from HEAD' >&2; exit 1; }
+    git diff --quiet HEAD -- || { echo 'Source checkout has local modifications' >&2; exit 1; }
+fi
 command -v dpkg-deb >/dev/null
 command -v glib-compile-schemas >/dev/null
 
@@ -31,8 +39,8 @@ mkdir -p -- "$target" "$root/DEBIAN"
 # Keep the two installers byte-for-byte consistent. The ZIP contains exactly
 # the GNOME extension root (not the enclosing uuid directory); Debian installs
 # the same files to /usr/share. Avoid installing a complete desktop in CI.
-python3 - "$target" <<'PY'
-import pathlib,shutil,sys
+python3 - "$target" "$source_sha" <<'PY'
+import pathlib,shutil,subprocess,sys
 src=pathlib.Path.cwd()
 dst=pathlib.Path(sys.argv[1])
 for name in (
@@ -47,7 +55,17 @@ for directory in ('backends', 'core', 'runtime', 'ui'):
 (dst/'schemas').mkdir()
 for schema in sorted((src/'schemas').glob('*.xml')):
     shutil.copy2(schema,dst/'schemas'/schema.name)
+# Compare the actual staged bytes, including any untracked glob matches.
+if sys.argv[2]:
+    for file in dst.rglob('*'):
+        if file.is_file():
+            ref = sys.argv[2] + ':' + file.relative_to(dst).as_posix()
+            if subprocess.check_output(['git', 'cat-file', 'blob', ref]) != file.read_bytes():
+                raise SystemExit('Package source mismatch: ' + ref)
 PY
+if [[ -n "$source_sha" ]]; then
+    printf '%s\n' "$source_sha" > "$target/SOURCE_SHA"
+fi
 glib-compile-schemas --strict "$target/schemas"
 test -f "$target/metadata.json"
 test -f "$target/extension.js"

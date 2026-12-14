@@ -298,6 +298,7 @@ test('superseded probe cannot apply stale availability; concurrent menu opens sh
         _updateLocalRouteSuggestion() {},
         _panel: {isSessionMenuOpen: true, renderSessionMenuState() { renders++; }},
     });
+    extension._availabilityProbe = {cancel() {}};
     const stale = extension._refreshAvailableBackendsAsync();
     const current = extension._refreshAvailableBackendsAsync();
     [false, true, false].forEach((available, i) => probes[i + 3]({available}));

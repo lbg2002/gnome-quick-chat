@@ -513,15 +513,18 @@ process.exit(0);
         // --- Turn 2: Simulate CLI spawn failure on a side-effecting prompt ---
         runtime.executable = '/nonexistent/binary/that/fails/spawn';
         runtime.commandPrefix = ['/nonexistent/binary/that/fails/spawn'];
-        await assert.rejects(
-            () => adapter.sendMessage({
-                promptText: '删除临时缓存目录 /tmp/danger',
-                turnMeta: {turnId: 'turn_2', messageId: 'asst_2', userMessageId: 'user_2'},
-                workspace: tmpRoot,
-                sessionId: 'sess_r3_sync',
-                specialDirs: {home: tmpRoot},
-            })
-        );
+        const rejected = await adapter.sendMessage({
+            promptText: '删除临时缓存目录 /tmp/danger',
+            turnMeta: {turnId: 'turn_2', messageId: 'asst_2', userMessageId: 'user_2'},
+            workspace: tmpRoot,
+            sessionId: 'sess_r3_sync',
+            specialDirs: {home: tmpRoot},
+        });
+        assert.equal(rejected.disposition, 'rejected_before_send');
+        assert.match(rejected.error, /Failed to execute/);
+        assert.equal(turns.activeTurn, null);
+        assert.equal(settledEvents.length, 1, 'No phantom completion for an unsent prompt');
+        assert.equal(store.messages.some(msg => msg.turnId === 'turn_2'), false);
 
         // After spawn failure, remoteSessionId MUST be invalidated!
         assert.equal(store.remoteSessionId, '', 'CLI spawn failure must invalidate remoteSessionId');
@@ -549,7 +552,7 @@ process.exit(0);
             sessionId: 'sess_r3_sync',
             specialDirs: {home: tmpRoot},
         });
-        while (settledEvents.length < 3) {
+        while (settledEvents.length < 2) {
             await new Promise(r => setTimeout(r, 15));
         }
         assert.equal(settledEvents.at(-1).status, 'completed');

@@ -28,7 +28,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gjs gir1.2-soup-3.0 libglib2.0-bin unzip dpkg-dev
+            gjs gir1.2-soup-3.0 libglib2.0-bin unzip dpkg-dev \
+            gir1.2-adw-1 gir1.2-gtk-4.0 xvfb xauth fonts-noto-cjk dbus-daemon
       - name: Validate release version and tag
         shell: bash
         run: |
@@ -51,10 +52,48 @@ jobs:
           bash -n install.sh uninstall.sh pack.sh scripts/*.sh
           glib-compile-schemas --strict --dry-run schemas
           npm test
+          gjs -m tests/gjs_markdown_memory.js
+          gjs -m tests/gjs_stale_runtime_cleanup.js
           gjs -m tests/gjs_smoke.js
+      - name: GIO session quarantine with private Trash
+        run: |
+          isolated="$(mktemp -d /tmp/qc-ci.XXXXXXXX)"
+          trap 'rm -rf -- "$isolated"' EXIT
+          export HOME="$isolated"
+          export QUICK_CHAT_TEST_ISOLATED=1 XDG_DATA_HOME="$HOME/data" XDG_RUNTIME_DIR="$HOME/runtime"
+          mkdir -m 700 "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR"
+          gjs -m tests/gjs_session_quarantine.js
+      - name: GTK and Adwaita preference layout on Ubuntu 26.04 (private Xvfb)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Build from stdin: no checkout, token or test code in the networked apt layer.
+          docker build -t quick-chat-gtk:ubuntu-26.04 - <<'DOCKERFILE'
+          FROM ubuntu:26.04
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                gjs gir1.2-adw-1 gir1.2-gtk-4.0 xvfb xauth fonts-noto-cjk dbus-daemon dbus-bin \
+              && dbus-uuidgen --ensure && rm -rf /var/lib/apt/lists/*
+          DOCKERFILE
+          # Run the untrusted checkout unprivileged, offline and read-only.
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --user 65534:65534 \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/checkout,readonly" -w /checkout \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777 \
+            -e HOME=/tmp/home -e XDG_RUNTIME_DIR=/tmp/runtime -e LANG=C.UTF-8 \
+            -e GSETTINGS_BACKEND=memory -e GDK_BACKEND=x11 -e GSK_RENDERER=cairo -e GTK_A11Y=none \
+            quick-chat-gtk:ubuntu-26.04 sh -ec '
+              mkdir -m 700 "$HOME" "$XDG_RUNTIME_DIR"
+              dpkg-query -W gjs gir1.2-adw-1 gir1.2-gtk-4.0
+              dbus-run-session -- xvfb-run -a -s "-screen 0 1280x1024x24 -nolisten tcp" gjs -m tests/gjs_prefs_layout.js
+            '
       - name: Build and verify packages
         run: |
-          bash scripts/build-packages.sh dist
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code HEAD --
+          QUICK_CHAT_SOURCE_SHA="$GITHUB_SHA" bash scripts/build-packages.sh dist
+          printf '%s\n' "$GITHUB_SHA" > dist/SOURCE_SHA
+          unzip -p dist/*.zip SOURCE_SHA | cmp - dist/SOURCE_SHA
+          dpkg-deb --fsys-tarfile dist/*.deb | tar -xOf - ./usr/share/gnome-shell/extensions/quick-chat@lbg2002.github.io/SOURCE_SHA | cmp - dist/SOURCE_SHA
           ls -lh dist/
           (cd dist && sha256sum -c SHA256SUMS)
           dpkg-deb --info dist/*.deb
@@ -69,11 +108,12 @@ jobs:
             dist/*.deb
             dist/*.zip
             dist/SHA256SUMS
+            dist/SOURCE_SHA
           if-no-files-found: error
           retention-days: 30
 
   release:
-    name: Publish signed-by-hash release assets
+    name: Publish source-verified release assets
     if: github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-24.04
@@ -90,29 +130,36 @@ jobs:
       - name: Reverify artifacts and publish tag release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
           GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
-          (cd release && sha256sum -c SHA256SUMS)
-          if [ "${GITHUB_REF_TYPE}" = "branch" ]; then
-            TAG="v$(node -p "require('./package.json').version")"
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              echo "Release $TAG already exists; skipping."
-              exit 0
-            fi
-            if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
-              echo "Tag $TAG exists without release; publishing existing tag."
-            else
-              git config user.name "github-actions[bot]"
-              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-              git tag "$TAG" "$GITHUB_SHA"
-              git push origin "refs/tags/$TAG"
-            fi
-          fi
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(cat release/SOURCE_SHA)" = "$GITHUB_SHA"
+          version="$(node -p "require('./package.json').version")"
+          TAG="v$version"
+          zip=quick-chat@lbg2002.github.io.shell-extension.zip
+          deb="gnome-shell-extension-quick-chat_${version}_all.deb"
+          (cd release && sha256sum "$zip" "$deb" | cmp - SHA256SUMS)
+          test "$(dpkg-deb -f "release/$deb" Version)" = "$version"
+          unzip -p "release/$zip" metadata.json | cmp - metadata.json
+          unzip -p "release/$zip" extension.js | cmp - extension.js
+          unzip -p "release/$zip" SOURCE_SHA | cmp - release/SOURCE_SHA
+          dpkg-deb --fsys-tarfile "release/$deb" | tar -xOf - ./usr/share/gnome-shell/extensions/quick-chat@lbg2002.github.io/SOURCE_SHA | cmp - release/SOURCE_SHA
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists; skipping."
             exit 0
           fi
-          gh release create "$TAG" release/*.zip release/*.deb release/SHA256SUMS \
+          remote_tag="$(git ls-remote --refs origin "refs/tags/$TAG")"
+          if [[ -z "$remote_tag" ]]; then
+            git push origin "$GITHUB_SHA:refs/tags/$TAG"
+          fi
+          # Peel annotated tags too. No force-moving tags or publishing assets
+          # for an existing tag built from a different commit.
+          git fetch --no-tags origin "refs/tags/$TAG"
+          if [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag $TAG does not match the verified package source."
+            exit 1
+          fi
+          gh release create "$TAG" "release/$zip" "release/$deb" release/SHA256SUMS release/SOURCE_SHA \
             --verify-tag --generate-notes --title "Quick Chat $TAG"

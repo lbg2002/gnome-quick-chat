@@ -98,7 +98,7 @@ function createMemorySessionIo() {
                 if (f.startsWith(prefix)) {
                     const rest = f.slice(prefix.length);
                     if (!rest.includes('/')) {
-                        seen.set(rest, {name: rest, isDir: false, isSymlink: false});
+                        seen.set(rest, {name: rest, isDir: false, isSymlink: false, isRegular: true});
                     }
                 }
             }
@@ -106,6 +106,23 @@ function createMemorySessionIo() {
         },
         async statMtimeMs() {
             return 1700000000000;
+        },
+        newId: () => 'test-uuid',
+        async pathType(p) {
+            return dirs.has(p) ? 'directory' : files.has(p) ? 'other' : 'missing';
+        },
+        async moveDirectory(from, to) {
+            assert.ok(dirs.delete(from) && !dirs.has(to));
+            dirs.add(to);
+            for (const [file, text] of [...files]) {
+                if (!file.startsWith(from + '/')) continue;
+                files.set(to + file.slice(from.length), text);
+                files.delete(file);
+            }
+        },
+        async trashDirectory(dir) {
+            assert.ok(dirs.delete(dir));
+            for (const f of files.keys()) if (f.startsWith(dir + '/')) files.delete(f);
         },
         async unlink(p) {
             files.delete(p);
@@ -417,6 +434,7 @@ test('F4: inspectSessionsWithIo, resolvePreviousSessionId & planSessionRetention
         s.meta.updatedAt = updatedAt;
         await io.replaceFile(s.metaPath, JSON.stringify(s.meta));
         await s.flush();
+        s.release();
     };
 
     await seedSession('curr_sess', now - 1000, '当前正在进行的提问');

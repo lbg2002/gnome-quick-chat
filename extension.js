@@ -72,6 +72,7 @@ import {
     deleteStoredSessionAsync,
     executeApprovedSessionCleanupAsync,
     listStoredSessionsAsync,
+    storedSessionExistsAsync,
     validateSessionId,
 } from './core/sessionStore.js';
 import {ChatPanelView, usesLightTheme} from './ui/chatPanel.js';
@@ -204,6 +205,7 @@ export default class QuickChat extends Extension {
                 onOpenPreferences: () => this._openExtensionPreferences(),
                 getCurrentResolvedModel: () => this._modelLabel || '',
                 getAvailableBackends: () => this._cachedAvailableBackends,
+                onRequestAvailability: () => this._refreshAvailableBackendsAsync(),
             });
 
             this._panel = new ChatPanelView({
@@ -233,7 +235,7 @@ export default class QuickChat extends Extension {
                 onNewSession: () => this._newSession(),
                 onRefreshSessionMenuState: () => this._refreshSessionMenuState(),
                 onRestorePreviousSession: sid => this._restoreSessionById(sid),
-                onExportSession: () => this._exportCurrentSession(),
+                onExportSession: options => this._exportCurrentSession(options),
                 onDeleteCurrentSession: () => this._deleteCurrentSession(),
                 onApproveRetentionCleanup: ids => this._approveRetentionCleanup(ids),
                 onCancelEditQuestion: () => this._cancelEditQuestion(),
@@ -280,7 +282,7 @@ export default class QuickChat extends Extension {
             this._registerGlobalKeybindings();
             this._panel.syncThemeStyle(this._interfaceSettings);
             this._applyPanelDimensions();
-            this._refreshAvailableBackendsAsync();
+            this._scheduleRouteDiscovery();
         } catch (err) {
             console.error('[Quick Chat] enable() failed, rolling back cleanly:', err);
             this.disable();
@@ -299,17 +301,19 @@ export default class QuickChat extends Extension {
             return;
         }
 
+        if (this._dateIntegration?.setDimensions) this._applyPanelDimensions();
         this._panel?.syncStatusPulse?.();
         this._panel?.syncThemeStyle(this._interfaceSettings);
         const client = this._chatController?.client;
         const baseUrl = this._getSettingString('openai-base-url', '').trim();
         if (client?.backend === 'openai' && client.openAIBaseUrl === baseUrl) {
             const gen = this._chatController.clientGeneration;
-            const refresh = {};
+            const refresh = {generation: this._registry?.generation};
             this._menuApiKeyRefresh = refresh;
             loadOpenAIApiKey(this._settings, baseUrl).then(key => {
                 if (this._isSessionUnlockedAndAlive(lifeGen) &&
                     this._menuApiKeyRefresh === refresh &&
+                    this._registry?.generation === refresh.generation &&
                     this._chatController?.clientGeneration === gen &&
                     this._chatController?.client === client &&
                     this._getSettingString('openai-base-url', '').trim() === baseUrl) {
@@ -327,7 +331,8 @@ export default class QuickChat extends Extension {
         this._clearTimer(this._focusEntryTimer);
         this._focusEntryTimer = this._scheduleTimeout(40, () => {
             this._focusEntryTimer = 0;
-            if (this._isSessionUnlockedAndAlive(lifeGen) && this._isChatVisible()) {
+            if (this._isSessionUnlockedAndAlive(lifeGen) && this._isChatVisible() &&
+                !this._modelPicker?.isOpen && !this._panel?.isSessionMenuOpen && !this._panel?.isFileAttachBarOpen) {
                 this._panel?.entry?.grab_key_focus();
             }
         });
@@ -338,6 +343,7 @@ export default class QuickChat extends Extension {
         // Shell may destroy its actor tree before dispatching pending sources
         // in the nested main loop used to finish shutdown.
         this._panelDestroyed = true;
+        this._cancelAvailabilityProbe();
         this._panel?.releaseNonActorState?.();
         this._panel = null;
         this._sessionMenuScan = null;
@@ -355,6 +361,7 @@ export default class QuickChat extends Extension {
         if (!this._enabled || this._lifecycleGeneration !== lifeGen) return;
         // Never expose transcript, pending attachments, or approved session scopes across lock screen / greeter.
         if (Main.sessionMode.isLocked || Main.sessionMode.isGreeter) {
+            this._cancelAvailabilityProbe();
             this._hideChatWork();
             this._capsule?.reset();
             this._dateIntegration?.menu?.close();
@@ -375,6 +382,7 @@ export default class QuickChat extends Extension {
             this._chatController?.stopClient();
             this._setBusy(false);
         } else {
+            this._scheduleRouteDiscovery();
             if (this._dateIntegration?.mountMode === 'datemenu') this._showNotifications();
             else {
                 this._panel?.wrapper?.show();
@@ -694,9 +702,16 @@ export default class QuickChat extends Extension {
         this._refreshAttachmentBarUi();
     }
 
-    _switchToAgentBackendForPath() {
-        if (!this._registry || this._chatController?.busy) return;
-        const avail = this._cachedAvailableBackends || new Set();
+    async _switchToAgentBackendForPath() {
+        if (!this._registry || this._isBusyOrMutating()) return;
+        const generation = this._lifecycleGeneration;
+        const paths = () => this._attachments.items.filter(item => item.kind === 'file_path').map(item => item.id);
+        const requested = paths();
+        if (!requested.length) return;
+        const avail = await this._refreshAvailableBackendsAsync();
+        if (!avail || !this._isSessionUnlockedAndAlive(generation) || !this._isChatVisible() ||
+            this._isBusyOrMutating() || this._getEffectiveBackend() !== 'openai' ||
+            !paths().some(id => requested.includes(id))) return;
         const targetBackend = avail.has('zcode')
             ? 'zcode'
             : avail.has('codex')
@@ -899,29 +914,63 @@ export default class QuickChat extends Extension {
         });
     }
 
+    _cancelAvailabilityProbe() {
+        this._backendProbeGen = (this._backendProbeGen ?? 0) + 1;
+        if (this._routeDiscoveryTimer) this._clearTimer(this._routeDiscoveryTimer);
+        this._routeDiscoveryTimer = 0;
+        if (this._availabilityProbe) {
+            // Discard cancelled single-flight entries before an unlock/re-enable.
+            invalidateBackendDetectionCaches('cli');
+            this._availabilityProbe.cancel();
+            this._availabilityProbe = null;
+        }
+    }
+
+    _scheduleRouteDiscovery() {
+        if (this._routeDiscoveryTimer) this._clearTimer(this._routeDiscoveryTimer);
+        this._routeDiscoveryTimer = 0;
+        // Runtime connection independently checks the selected backend. Only
+        // routing and explicit picker/path actions need the other candidates.
+        if (!this._isSessionUnlockedAndAlive() ||
+            (!this._modelPicker?.isOpen && !this._getSettingBool('enable-model-routing', false))) return;
+        this._routeDiscoveryTimer = this._scheduleTimeout(120, () => {
+            this._routeDiscoveryTimer = 0;
+            if (this._modelPicker?.isOpen || this._getSettingBool('enable-model-routing', false))
+                this._refreshAvailableBackendsAsync();
+        });
+    }
+
     async _refreshAvailableBackendsAsync() {
         const lifeGen = this._lifecycleGeneration;
-        if (!this._enabled) return;
+        if (!this._isSessionUnlockedAndAlive(lifeGen)) return;
+        if (this._routeDiscoveryTimer) this._clearTimer(this._routeDiscoveryTimer);
+        this._routeDiscoveryTimer = 0;
         const probeGen = this._backendProbeGen = (this._backendProbeGen ?? 0) + 1;
         const zcodePath = this._getSettingString('zcode-path', '');
         const codexPath = this._getSettingString('codex-path', '');
         const dshPath = this._getSettingString('dsh-path', '');
         const openaiBaseUrl = this._getSettingString('openai-base-url', '').trim();
+        // Concurrent callers share the same detection cache and cancellation scope.
+        const cancellable = this._availabilityProbe ??= new Gio.Cancellable();
         try {
-            const [zSel, cSel, dSel] = await Promise.all([
-                detectBackendSelectionAsync({configuredBackend: 'zcode', zcodePath, codexPath, dshPath, openaiBaseUrl}),
-                detectBackendSelectionAsync({configuredBackend: 'codex', zcodePath, codexPath, dshPath, openaiBaseUrl}),
-                detectBackendSelectionAsync({configuredBackend: 'dsh', zcodePath, codexPath, dshPath, openaiBaseUrl}),
-            ]);
+            const backends = ['zcode', 'codex', 'dsh'];
+            const results = await Promise.allSettled(backends.map(configuredBackend =>
+                detectBackendSelectionAsync({
+                    configuredBackend, zcodePath, codexPath, dshPath, openaiBaseUrl,
+                }, {cancellable})
+            ));
             if (probeGen !== this._backendProbeGen || !this._isSessionUnlockedAndAlive(lifeGen)) return;
-            const nextSet = new Set();
-            if (zSel?.available) nextSet.add('zcode');
-            if (cSel?.available) nextSet.add('codex');
-            if (dSel?.available) nextSet.add('dsh');
+            const nextSet = new Set(backends.filter((_, i) => results[i].value?.available));
             if (openaiBaseUrl) nextSet.add('openai');
             this._cachedAvailableBackends = nextSet;
             this._updateLocalRouteSuggestion(this._panel?.entry?.get_text() || '');
-        } catch (_) {}
+            this._modelPicker?.refreshResultsOnly();
+            return nextSet;
+        } catch (_) {
+            return null;
+        } finally {
+            if (probeGen === this._backendProbeGen) this._availabilityProbe = null;
+        }
     }
 
     _onEntryTextChanged(text) {
@@ -990,10 +1039,12 @@ export default class QuickChat extends Extension {
     }
 
     _applyPanelDimensions() {
-        const shared = this._dateIntegration?.setDimensions(
-            this._getSettingInt('panel-width', 460),
-            this._getSettingInt('panel-height', 380));
-        this._panel?.applyDimensions({shared});
+        const requestedWidth = this._getSettingInt('panel-width', 460);
+        const requestedHeight = this._getSettingInt('panel-height', 380);
+        const {width, height} = this._dateIntegration?.fitDimensions?.(requestedWidth, requestedHeight)
+            ?? {width: requestedWidth, height: requestedHeight};
+        const shared = this._dateIntegration?.setDimensions(width, height);
+        this._panel?.applyDimensions({shared, width, height});
     }
 
     _connectSettingsSignals() {
@@ -1035,6 +1086,7 @@ export default class QuickChat extends Extension {
         });
         watch('enable-model-routing', () => {
             if (this._enabled) {
+                this._scheduleRouteDiscovery();
                 this._updateLocalRouteSuggestion(this._panel?.entry?.get_text() || '');
             }
         });
@@ -1077,8 +1129,10 @@ export default class QuickChat extends Extension {
                 }));
             }
             if (cacheInvalidateKeys.has(keyName)) {
+                this._cancelAvailabilityProbe();
                 invalidateBackendDetectionCaches();
-                this._refreshAvailableBackendsAsync();
+                this._cachedAvailableBackends?.clear();
+                this._scheduleRouteDiscovery();
             }
             if (keyName !== 'session-id' && !this._panel?.mountedCards?.length) {
                 this._panel?.buildEmptyState();
@@ -1188,20 +1242,13 @@ export default class QuickChat extends Extension {
                 throw new Error('连接已取消');
             }
         };
-        const openaiBaseUrl = this._getSettingString('openai-base-url', '').trim();
         assertCurrent();
-        const selection = await detectBackendSelectionAsync({
-            configuredBackend: this._getSettingString('backend', 'auto'),
-            zcodePath: this._getSettingString('zcode-path', ''),
-            codexPath: this._getSettingString('codex-path', ''),
-            dshPath: this._getSettingString('dsh-path', ''),
-            openaiBaseUrl,
-        }, {cancellable});
+        const config = await this._registry.resolveRuntimeSnapshot({
+            detect: inputs => detectBackendSelectionAsync(inputs, {cancellable}),
+            loadKey: url => loadOpenAIApiKey(this._settings, url),
+            assertCurrent,
+        });
         assertCurrent();
-        const eff = selection?.effectiveBackend || 'unconfigured';
-        const apiKey = eff === 'openai' ? await loadOpenAIApiKey(this._settings, openaiBaseUrl) : '';
-        assertCurrent();
-        const config = this._registry.buildRuntimeConfig(eff, {apiKey});
 
         const workspace = requireWorkspaceDirectory(config.workspace);
 
@@ -1245,20 +1292,31 @@ export default class QuickChat extends Extension {
         if (!this._isSessionUnlockedAndAlive() || !this._chatController?.client || !this._panel?.historyWindow) {
             return null;
         }
-        const beforeIndex = Number(this._panel.historyWindow.externalArchivedCount || 0);
-        if (beforeIndex <= 0) return null;
+        const history = this._panel.historyWindow;
+        if (!(history.externalArchivedCount > 0)) return null;
+        const life = this._lifecycleGeneration;
+        const {client, clientGeneration, currentSessionId} = this._chatController;
+        const current = () => this._isSessionUnlockedAndAlive(life) &&
+            client === this._chatController?.client && clientGeneration === this._chatController.clientGeneration &&
+            currentSessionId === this._chatController.currentSessionId && history === this._panel?.historyWindow;
         try {
-            const data = await this._chatController.client.request('get_archive_page', {
-                beforeIndex,
+            const data = await client.request('get_archive_page', {
+                beforeArchiveOffset: history.nextBeforeArchiveOffset,
+                beforeMessageId: history.allMessages?.[0]?.id || '',
                 limit: pageSize,
             });
+            if (!current()) return null;
+            const next = data?.nextBeforeArchiveOffset ?? data?.pageStartIndex ?? data?.olderRemainingCount;
+            if (!Array.isArray(data?.messages) || !Number.isSafeInteger(next) || next < 0) {
+                throw new Error('归档游标无效');
+            }
             return {
-                messages: detailedMessages(data?.messages || []),
-                olderRemainingCount: Number(data?.olderRemainingCount ?? 0),
-                pageStartIndex: Number(data?.pageStartIndex ?? 0),
-                pageEndIndex: Number(data?.pageEndIndex ?? 0),
+                messages: detailedMessages(data.messages),
+                nextBeforeArchiveOffset: next,
+                remainingOlderCount: data.remainingOlderCount ?? data.olderRemainingCount ?? next,
             };
-        } catch (_) {
+        } catch (err) {
+            if (current()) this._panel?.setStatusIndicator('error', '归档读取失败，请重试：' + err.message);
             return null;
         }
     }
@@ -1455,11 +1513,6 @@ export default class QuickChat extends Extension {
             return Clutter.EVENT_STOP;
         }
 
-        if (symbol === Clutter.KEY_Escape && !shift && !ctrl && this._chatController?.busy) {
-            this._abort();
-            return Clutter.EVENT_STOP;
-        }
-
         if (this._panel?.isSlashMenuOpen) {
             if (!ctrl && !shift && symbol === Clutter.KEY_Up) {
                 this._panel.moveSlashSelection(-1);
@@ -1469,8 +1522,8 @@ export default class QuickChat extends Extension {
                 this._panel.moveSlashSelection(1);
                 return Clutter.EVENT_STOP;
             }
-            if (!ctrl && (symbol === Clutter.KEY_Tab || symbol === Clutter.KEY_ISO_Left_Tab ||
-                ((symbol === Clutter.KEY_Return || symbol === Clutter.KEY_KP_Enter) && !shift))) {
+            if (!ctrl && !shift && (symbol === Clutter.KEY_Tab ||
+                symbol === Clutter.KEY_Return || symbol === Clutter.KEY_KP_Enter)) {
                 // Stage F1: Tab / Enter on slash completion ONLY fills the input draft, never auto-sends!
                 this._panel.acceptSlashSelection();
                 return Clutter.EVENT_STOP;
@@ -1483,6 +1536,7 @@ export default class QuickChat extends Extension {
             else if (this._panel?.isSessionMenuOpen) this._panel.toggleSessionMenu(false);
             else if (this._panel?.isFileAttachBarOpen) this._panel.toggleFileAttachBar(false);
             else if (this._editingTurnInfo) this._cancelEditQuestion();
+            else if (this._chatController?.busy) this._abort();
             else return Clutter.EVENT_PROPAGATE;
             return Clutter.EVENT_STOP;
         }
@@ -1647,6 +1701,7 @@ export default class QuickChat extends Extension {
         if (!promptText || !this._panel || !this._chatController || this._isBusyOrMutating()) return;
         this._sessionMutationLock = true;
 
+        const editSnapshot = clearEditState ? this._editingTurnInfo : null;
         let lifeGen = this._lifecycleGeneration;
         let generation = this._chatController.clientGeneration;
         let expectedSessionId = this._chatController.currentSessionId || this._getSettingString('session-id', '');
@@ -1723,9 +1778,7 @@ export default class QuickChat extends Extension {
                 state: 'starting',
             };
 
-            if (recordHistoryText) {
-                this._recordPromptHistory(recordHistoryText);
-            }
+            this._latestSubmittedTurnId = turnId;
             if (clearEditState) {
                 this._cancelEditQuestion({keepEntry: true});
             }
@@ -1762,8 +1815,60 @@ export default class QuickChat extends Extension {
         const {turnId, userMessageId: effectiveUserMessageId, messageId} = activeTurn;
         const shownUserText = displayUserText || promptText;
 
+        const stillOurs = () => this._isSessionUnlockedAndAlive(lifeGen) &&
+            generation === this._chatController?.clientGeneration &&
+            this._latestSubmittedTurnId === turnId &&
+            (this._chatController.currentSessionId || this._getSettingString('session-id', '')) === expectedSessionId &&
+            (!this._chatController.activeTurnState || this._chatController.activeTurnState.turnId === turnId);
+        const rollbackUnsent = async (reason, cancelled = false) => {
+            if (!stillOurs()) return;
+            this._chatController.activeTurnState = null;
+            this._live = null;
+            this._panel?.truncateMessagesFromId(effectiveUserMessageId);
+            let restored = false;
+            if (rewindUserMessageId && this._canUndoLastRewind) {
+                this._sessionMutationLock = true;
+                try {
+                    const undo = await this._chatController.client.request('undo_last_rewind');
+                    if (!stillOurs()) return;
+                    if (undo?.ok) {
+                        this._canUndoLastRewind = false;
+                        this._panel?.renderInitialHistory(detailedMessages(undo.messages || []),
+                            text => this._recordPromptHistory(text),
+                            {externalArchivedCount: Number(undo.archivedCount || 0)});
+                        restored = true;
+                    }
+                } catch (_) {
+                    // Keep undo available if the transactional restore failed.
+                } finally {
+                    if (lifeGen === this._lifecycleGeneration) this._sessionMutationLock = false;
+                }
+            }
+            if (!stillOurs()) return;
+            this._setBusy(false);
+            const notice = rewindUserMessageId && !restored ? '；此前历史未恢复，请检查撤销回退' : '';
+            this._panel?.setStatusIndicator(cancelled && !notice ? 'ready' : 'error',
+                `请求未发送：${reason}${notice}`);
+            if (restoreDraftOnEarlyError && this._panel?.entry && !this._panel.entry.get_text()) {
+                if (editSnapshot && restored) {
+                    this._editingTurnInfo = editSnapshot;
+                    this._panel.setEditQuestionBanner(true, restoreDraftOnEarlyError, {
+                        discardedCount: Number(editSnapshot.discardedSubsequentCount || 0),
+                        hasPreservedAttachments: Boolean(editSnapshot.hasPreservedAttachments),
+                        hadSideEffectTools: Boolean(editSnapshot.hadSideEffectTools),
+                    });
+                }
+                this._panel.setEntryTextProgrammatically(restoreDraftOnEarlyError, {focus: true, cursorAtEnd: true});
+            }
+            if (clearAttachments && attachmentSnapshot && this._attachments && this._attachments.count === 0) {
+                this._attachments.restoreFromSnapshot(attachmentSnapshot);
+                this._refreshAttachmentBarUi();
+            }
+            if (this._chatController.needsReconnect) this._reconnectNow();
+        };
+        let result;
         try {
-            const result = await this._chatController.client.request('prompt', {
+            result = await this._chatController.client.request('prompt', {
                 message: promptText,
                 ...(hasAttachments ? {hasAttachments: true} : {}),
                 ...(shownUserText !== promptText ? {displayUserText: shownUserText} : {}),
@@ -1775,71 +1880,29 @@ export default class QuickChat extends Extension {
                 clientGeneration: generation,
                 lifecycleGeneration: lifeGen,
             });
-            if (['rejected_budget', 'rejected_before_send'].includes(result?.disposition)) {
-                // Model or budget validation can reject a request before sending.
-                if (
-                    !this._isSessionUnlockedAndAlive(lifeGen) ||
-                    generation !== this._chatController?.clientGeneration ||
-                    (this._chatController.activeTurnState &&
-                     this._chatController.activeTurnState.turnId !== turnId)
-                ) {
-                    return;
-                }
-                this._chatController.activeTurnState = null;
-                this._setBusy(false);
-                if (!reuseExistingUserCard) {
-                    this._panel?.truncateMessagesFromId(effectiveUserMessageId);
-                }
-                this._panel?.setStatusIndicator('error',
-                    `⚠️ 请求未发送：${result.error || '超出模型上下文预算'}`);
-                if (restoreDraftOnEarlyError && this._panel?.entry && !this._panel.entry.get_text()) {
-                    this._panel.setEntryTextProgrammatically(restoreDraftOnEarlyError, {
-                        focus: true, cursorAtEnd: true,
-                    });
-                }
-                if (clearAttachments && attachmentSnapshot && this._attachments && this._attachments.count === 0) {
-                    this._attachments.restoreFromSnapshot(attachmentSnapshot);
-                    this._refreshAttachmentBarUi();
-                }
-                return;
-            }
-            if (
-                this._isSessionUnlockedAndAlive(lifeGen) &&
-                generation === this._chatController?.clientGeneration &&
-                this._chatController.activeTurnState?.turnId === turnId &&
-                result?.disposition === 'handled'
-            ) {
-                this._chatController.activeTurnState = null;
-                this._setBusy(false);
-                this._panel.setStatusIndicator('ready', this._idleStatus || '随问');
-            }
-            return this._isSessionUnlockedAndAlive(lifeGen) &&
-                this._chatController?.activeTurnState?.turnId === turnId;
         } catch (error) {
-            if (
-                !this._isSessionUnlockedAndAlive(lifeGen) ||
-                generation !== this._chatController?.clientGeneration
-            ) {
-                return;
-            }
-            if (this._chatController.activeTurnState && this._chatController.activeTurnState.turnId !== turnId) {
-                return;
-            }
-            this._chatController.activeTurnState = null;
-            this._panel?.setStatusIndicator('error', `发送失败：${error.message}`);
+            if (!stillOurs()) return;
             this._syncDiagnosticsSnapshot({lastConnectionError: error.message || String(error)});
-            this._setBusy(false);
-            if (restoreDraftOnEarlyError && this._panel?.entry && !this._panel.entry.get_text()) {
-                this._panel.setEntryTextProgrammatically(restoreDraftOnEarlyError, {focus: true, cursorAtEnd: true});
-            }
-            if (clearAttachments && attachmentSnapshot && this._attachments && this._attachments.count === 0) {
-                this._attachments.restoreFromSnapshot(attachmentSnapshot);
-                this._refreshAttachmentBarUi();
-            }
-            if (String(error.message || '').includes('超时')) {
-                this._chatController.stopClient();
-            }
+            return rollbackUnsent(error.message || String(error));
         }
+        if (!stillOurs()) return;
+        if (['rejected_budget', 'rejected_before_send', 'cancelled'].includes(result?.disposition)) {
+            const cancelled = result.disposition === 'cancelled';
+            return rollbackUnsent(cancelled ? '已取消' : (result.error || '超出模型上下文预算'), cancelled);
+        }
+        if (recordHistoryText) this._recordPromptHistory(recordHistoryText);
+        if (result?.disposition === 'interrupted') {
+            this._chatController.activeTurnState = null;
+            this._setBusy(false);
+            this._panel.setStatusIndicator('error', '请求已发出，结果不确定，请先核实，避免重复执行');
+            return;
+        }
+        if (this._chatController.activeTurnState?.turnId === turnId && result?.disposition === 'handled') {
+            this._chatController.activeTurnState = null;
+            this._setBusy(false);
+            this._panel.setStatusIndicator('ready', this._idleStatus || '随问');
+        }
+        return this._chatController.activeTurnState?.turnId === turnId;
     }
 
     _ensureLiveCard(event = null) {
@@ -2317,6 +2380,7 @@ export default class QuickChat extends Extension {
 
         if ((event.type === 'message_end' || event.type === 'message_final') && event.message?.role === 'assistant') {
             const text = messageText(event.message);
+            this._capsule?.recordFinalText?.(event, text);
             const thinking = messageThinking(event.message);
             const finishReason = String(event.finishReason || event.message?.finishReason || '');
             const isPartial = Boolean(event.partial || event.message?.partial || finishReason === 'length');
@@ -2530,6 +2594,7 @@ export default class QuickChat extends Extension {
         if (!this._enabled || !this._settings) return;
         this._diagState = {
             ...(this._diagState || {}),
+            clientReady: Boolean(this._chatController?.ready),
             ...patch,
         };
         if (!this._hasKey('last-diagnostic-json')) return;
@@ -2612,11 +2677,11 @@ export default class QuickChat extends Extension {
         let existingSessionIds = [];
         if (target.sessionId && target.sessionId !== currentSessionId) {
             try {
-                const list = await listStoredSessionsAsync();
-                existingSessionIds = list.map(s => s.sessionId);
+                if (await storedSessionExistsAsync(target.sessionId)) existingSessionIds = [target.sessionId];
             } catch (_) {}
         }
-        if (!this._isSessionUnlockedAndAlive(lifeGen)) return;
+        if (!this._isSessionUnlockedAndAlive(lifeGen) ||
+            this._getSettingString('session-id', '') !== currentSessionId) return;
 
         const resolved = resolveNotificationClickTarget(target, {
             isLocked: Boolean(Main.sessionMode.isLocked),
@@ -2718,15 +2783,29 @@ export default class QuickChat extends Extension {
         }
     }
 
+    _beginSessionMutation() {
+        const life = this._lifecycleGeneration;
+        const id = this._getSettingString('session-id', '');
+        const token = this._sessionMutationLock = {};
+        return {
+            current: () => this._sessionMutationLock === token &&
+                this._isSessionUnlockedAndAlive(life) && this._getSettingString('session-id', '') === id,
+            finish: () => {
+                if (this._sessionMutationLock === token) this._sessionMutationLock = false;
+            },
+        };
+    }
+
     async _undoLastRewind() {
         if (!this._isSessionUnlockedAndAlive() || !this._chatController?.client || this._isBusyOrMutating()) {
             return;
         }
-        this._sessionMutationLock = true;
-        const lifeGen = this._lifecycleGeneration;
+        const mutation = this._beginSessionMutation();
+        const client = this._chatController.client;
+        const current = () => mutation.current() && this._chatController?.client === client;
         try {
-            const res = await this._chatController.client.request('undo_last_rewind');
-            if (!this._isSessionUnlockedAndAlive(lifeGen)) return;
+            const res = await client.request('undo_last_rewind');
+            if (!current()) return;
             if (!res?.ok) {
                 this._panel?.setStatusIndicator('error', `⚠️ ${res?.error || '撤销回退失败'}`);
                 return;
@@ -2740,9 +2819,9 @@ export default class QuickChat extends Extension {
             this._panel?.scrollBottom(true, true);
             this._panel?.setStatusIndicator('ready', `✓ 已恢复此前回退舍弃的 ${res.restoredCount || 0} 条记录`);
         } catch (err) {
-            this._panel?.setStatusIndicator('error', `⚠️ 撤销回退失败：${err?.message || err}`);
+            if (current()) this._panel?.setStatusIndicator('error', `⚠️ 撤销回退失败：${err?.message || err}`);
         } finally {
-            this._sessionMutationLock = false;
+            mutation.finish();
         }
     }
 
@@ -2768,15 +2847,10 @@ export default class QuickChat extends Extension {
         const panel = this._panel;
         const dirtyGen = this._sessionListDirtyGen ?? 0;
         const generation = this._sessionMenuGen = (this._sessionMenuGen ?? 0) + 1;
-        let scan = this._sessionMenuScan;
-        if (scan?.panel !== panel || scan.lifeGen !== lifeGen || scan.dirtyGen !== dirtyGen) {
-            scan = {panel, lifeGen, dirtyGen, promise: listStoredSessionsAsync({metadataOnly: true})};
-            this._sessionMenuScan = scan;
-        }
-        try {
-            const sessions = await scan.promise;
-            if (generation !== this._sessionMenuGen || !this._isSessionUnlockedAndAlive(lifeGen) ||
-                this._panel !== panel || !panel.isSessionMenuOpen) return;
+        const visible = () => this._isSessionUnlockedAndAlive(lifeGen) && this._panel === panel &&
+            panel.isSessionMenuOpen && dirtyGen === (this._sessionListDirtyGen ?? 0);
+        const render = (sessions, partial = false) => {
+            if (generation !== this._sessionMenuGen || !visible() || panel._sessionDeleteConfirming) return;
             const currentSessionId = this._getSettingString('session-id', '');
             const explicitPrev = this._getSettingString('previous-session-id', '');
             const previousSessionId = resolvePreviousSessionId(sessions, currentSessionId, explicitPrev);
@@ -2788,7 +2862,7 @@ export default class QuickChat extends Extension {
                 recentSessions.push({sessionId, preview, messageCount, updatedAt});
                 if (recentSessions.length === 5) break;
             }
-            const cleanupPlan = planSessionRetentionCleanup(sessions, {
+            const cleanupPlan = partial ? null : planSessionRetentionCleanup(sessions, {
                 currentSessionId,
                 previousSessionId,
                 maxSessions: this._getSettingInt('session-retention-max-count', 20),
@@ -2807,7 +2881,27 @@ export default class QuickChat extends Extension {
                 saveWarning: this._diagState?.sessionSaveWarning || '',
                 canUndoLastRewind: Boolean(this._canUndoLastRewind),
             });
+        };
+        let scan = this._sessionMenuScan;
+        if (scan?.panel !== panel || scan.lifeGen !== lifeGen || scan.dirtyGen !== dirtyGen) {
+            scan = {panel, lifeGen, dirtyGen, render};
+            this._sessionMenuScan = scan;
+            const recentIds = [this._getSettingString('previous-session-id', ''),
+                ...(this._recentSessionIds || [])].filter(Boolean);
+            scan.promise = listStoredSessionsAsync({
+                metadataOnly: true,
+                recentIds,
+                onRecent: sessions => scan.render(sessions, true),
+                canContinue: () => this._sessionMenuScan === scan && visible(),
+            });
+        } else scan.render = render;
+        try {
+            const sessions = await scan.promise;
+            if (generation !== this._sessionMenuGen || !visible()) return;
+            this._recentSessionIds = sessions.filter(s => s.messageCount > 0).slice(0, 8).map(s => s.sessionId);
+            render(sessions);
         } catch (_) {
+            if (visible()) panel.setStatusIndicator?.('error', '最近会话读取失败，请重新打开菜单');
         } finally {
             if (this._sessionMenuScan === scan) this._sessionMenuScan = null;
         }
@@ -2848,7 +2942,7 @@ export default class QuickChat extends Extension {
         const currentId = this._getSettingString('session-id', '');
         if (validTarget === currentId) return;
 
-        this._sessionMutationLock = true;
+        const mutation = this._beginSessionMutation();
         this._attachments?.invalidatePendingReads({nextSessionId: validTarget});
         const lifeGen = this._lifecycleGeneration;
         try {
@@ -2865,6 +2959,11 @@ export default class QuickChat extends Extension {
                 return;
             }
 
+            if (!await storedSessionExistsAsync(validTarget)) {
+                if (mutation.current()) this._panel?.setStatusIndicator('error', '该会话已不存在或正在清理');
+                return;
+            }
+            if (!mutation.current() || this._chatController.client !== prevClient || this._chatController.busy) return;
             this._rememberPreviousNonEmptySessionId(currentId);
             this._resetTransientComposerState(validTarget);
             this._chatController.stopClient();
@@ -2876,38 +2975,49 @@ export default class QuickChat extends Extension {
                     this._ensureClient();
                 }
             });
+        } catch (err) {
+            if (mutation.current()) this._panel?.setStatusIndicator('error', '恢复会话失败：' + err.message);
         } finally {
-            if (lifeGen === this._lifecycleGeneration) this._sessionMutationLock = false;
+            mutation.finish();
         }
     }
 
-    async _exportCurrentSession() {
+    async _exportCurrentSession({copyOnly = false} = {}) {
         if (!this._isSessionUnlockedAndAlive() || !this._chatController) return;
-        const lifeGen = this._lifecycleGeneration;
-        if (!this._chatController.ready) {
-            await this._ensureClient();
-        }
-        if (!this._isSessionUnlockedAndAlive(lifeGen) || !this._chatController?.client) return;
+        const life = this._lifecycleGeneration;
+        const sessionId = this._getSettingString('session-id', '');
+        const operation = this._exportOperation = {};
+        const controller = this._chatController;
+        let client = null;
+        let generation;
+        const current = () => this._isSessionUnlockedAndAlive(life) && this._exportOperation === operation &&
+            this._getSettingString('session-id', '') === sessionId && this._chatController === controller &&
+            (!client || (controller.client === client && controller.clientGeneration === generation &&
+                controller.currentSessionId === sessionId));
         try {
-            const res = await this._chatController.client.request('export_session', {format: 'markdown'});
-            if (!this._isSessionUnlockedAndAlive(lifeGen)) return;
-            if (res?.content) {
+            if (!controller.ready) await this._ensureClient();
+            client = controller.client;
+            generation = controller.clientGeneration;
+            if (!client || !current()) return;
+            const res = await client.request('export_session', {format: 'markdown', copyOnly});
+            if (!current() || res.sessionId !== sessionId) return;
+            if (copyOnly) {
+                if (!res.content) throw new Error('没有可复制的对话');
                 St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, res.content);
             }
-            this._panel?.setStatusIndicator('ready', '✓ 已导出对话至 exports 目录并复制 Markdown');
+            this._panel?.setStatusIndicator('ready', copyOnly ? '✓ 已复制 Markdown' : '✓ 已导出对话至 exports 目录');
             this._scheduleTimeout(3200, () => {
-                if (this._isSessionUnlockedAndAlive(lifeGen) && !this._chatController?.busy) {
-                    this._panel?.setStatusIndicator('ready', this._idleStatus || '随问');
-                }
+                if (current() && !controller.busy) this._panel?.setStatusIndicator('ready', this._idleStatus || '随问');
             });
         } catch (err) {
-            this._panel?.setStatusIndicator('error', `⚠️ 导出失败：${err?.message || err}`);
+            if (current()) this._panel?.setStatusIndicator('error',
+                '⚠️ ' + (copyOnly ? '复制' : '导出') + '失败：' + (err?.message || err));
         }
     }
 
     async _deleteCurrentSession() {
-        if (!this._chatController || this._isBusyOrMutating()) return;
-        this._sessionMutationLock = true;
+        if (!this._isSessionUnlockedAndAlive() || !this._chatController || this._isBusyOrMutating()) return;
+        const mutation = this._beginSessionMutation();
         this._attachments?.invalidatePendingReads();
         const lifeGen = this._lifecycleGeneration;
         const victimId = this._getSettingString('session-id', '');
@@ -2915,30 +3025,16 @@ export default class QuickChat extends Extension {
         try {
             this._chatController.client?.revokeApprovedScopes?.();
             this._chatController.stopClient();
+            const deletion = await deleteStoredSessionAsync(victimId, {canDelete: mutation.current});
+            if (!mutation.current()) return;
+            if (!deletion?.ok) {
+                if (!deletion.recoveryPath) await this._ensureClient();
+                if (mutation.current()) this._panel?.setStatusIndicator('error',
+                    '删除失败：' + (deletion.error || '未移至回收站'));
+                return;
+            }
             if (this._hasKey('previous-session-id') && this._getSettingString('previous-session-id', '') === victimId) {
                 this._settings.set_string('previous-session-id', '');
-            }
-
-            let deletion = null;
-            try {
-                deletion = await deleteStoredSessionAsync(victimId);
-            } catch (err) {
-                deletion = {ok: false, error: err?.message || String(err)};
-            }
-            if (!deletion?.ok) {
-                if (this._isSessionUnlockedAndAlive(lifeGen)) {
-                    await this._ensureClient();
-                    this._panel?.setStatusIndicator('error',
-                        `⚠️ 删除会话失败：${deletion?.error || '文件删除未完成'}。会话未切换，请核查原始文件。`);
-                }
-                return;
-            }
-            if (
-                !this._isSessionUnlockedAndAlive(lifeGen) ||
-                this._chatController.busy ||
-                this._getSettingString('session-id', '') !== victimId
-            ) {
-                return;
             }
 
             const nextSessionId = GLib.uuid_string_random();
@@ -2952,8 +3048,10 @@ export default class QuickChat extends Extension {
                     this._ensureClient();
                 }
             });
+        } catch (err) {
+            if (mutation.current()) this._panel?.setStatusIndicator('error', '删除会话未完成：' + err.message);
         } finally {
-            this._sessionMutationLock = false;
+            mutation.finish();
         }
     }
 
@@ -2961,10 +3059,11 @@ export default class QuickChat extends Extension {
         if (!this._isSessionUnlockedAndAlive() || !Array.isArray(candidateIds) || candidateIds.length === 0) {
             return;
         }
-        const lifeGen = this._lifecycleGeneration;
+        if (this._isBusyOrMutating()) return;
+        const mutation = this._beginSessionMutation();
         try {
             const sessions = await listStoredSessionsAsync();
-            if (!this._isSessionUnlockedAndAlive(lifeGen)) return;
+            if (!mutation.current()) return;
             const currentSessionId = this._getSettingString('session-id', '');
             const previousSessionId = resolvePreviousSessionId(sessions, currentSessionId,
                 this._getSettingString('previous-session-id', ''));
@@ -2978,17 +3077,21 @@ export default class QuickChat extends Extension {
             const eligible = cleanupPlan.candidatesToDelete.map(c => c.sessionId).filter(id => approved.has(id));
             const res = await executeApprovedSessionCleanupAsync(eligible, {
                 protectedIds: [currentSessionId, previousSessionId].filter(Boolean),
+                canDelete: id => mutation.current() && !this._chatController?.busy &&
+                    id !== this._getSettingString('previous-session-id', ''),
             });
-            if (res?.deletedCount > 0) this._invalidateSessionMenuScan();
-            if (!this._isSessionUnlockedAndAlive(lifeGen)) return;
-            this._panel?.setStatusIndicator('ready', `✓ 已清理 ${res.deletedCount} 个超出保留策略的旧会话`);
-            this._scheduleTimeout(3000, () => {
-                if (this._isSessionUnlockedAndAlive(lifeGen) && !this._chatController?.busy) {
-                    this._panel?.setStatusIndicator('ready', this._idleStatus || '随问');
-                }
-            });
+            if (!mutation.current()) return;
+            if (res.deletedCount || res.recoveryPaths.length) this._invalidateSessionMenuScan();
+            const skipped = res.skippedCount + approved.size - eligible.length;
+            const summary = '已移至回收站 ' + res.deletedCount + '，跳过 ' + skipped + '，失败 ' + res.errors.length;
+            const detail = res.recoveryPaths.length ? '；恢复目录：' + res.recoveryPaths.join('；')
+                : res.errors.length ? '；' + res.errors[0] : '';
+            const complete = res.deletedCount > 0 && !skipped && !res.errors.length;
+            this._panel?.setStatusIndicator(complete ? 'ready' : 'error', summary + detail);
         } catch (err) {
-            this._panel?.setStatusIndicator('error', `⚠️ 清理旧会话失败：${err?.message || err}`);
+            if (mutation.current()) this._panel?.setStatusIndicator('error', '清理旧会话失败：' + (err?.message || err));
+        } finally {
+            mutation.finish();
         }
     }
 
@@ -3016,7 +3119,7 @@ export default class QuickChat extends Extension {
 
     async _newSession() {
         if (!this._isSessionUnlockedAndAlive() || !this._chatController || this._isBusyOrMutating()) return;
-        this._sessionMutationLock = true;
+        const mutation = this._beginSessionMutation();
         const switchToken = {};
         this._sessionSwitchInFlight = switchToken;
         let switchScheduled = false;
@@ -3082,7 +3185,7 @@ export default class QuickChat extends Extension {
                 this._panel?.setStatusIndicator('error', err?.message || String(err));
             }
         } finally {
-            if (this._lifecycleGeneration === lifeGen) this._sessionMutationLock = false;
+            mutation.finish();
             if (!switchScheduled) finishSwitch();
         }
     }
@@ -3091,6 +3194,7 @@ export default class QuickChat extends Extension {
         ++nextLifecycleGeneration;
         this._lifecycleGeneration = 0;
         this._enabled = false;
+        this._cancelAvailabilityProbe();
         this._sessionMutationLock = false;
         this._sessionSwitchInFlight = false;
         this._browserLaunch = null;

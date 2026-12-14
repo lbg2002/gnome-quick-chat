@@ -25,6 +25,7 @@ export class ModelPickerController {
         registry,
         getEffectiveBackend,
         getAvailableBackends = null,
+        onRequestAvailability = null,
         getActiveRuntimeInfo = null,
         getClient,
         isExtensionAlive,
@@ -34,6 +35,7 @@ export class ModelPickerController {
         this._registry = registry;
         this._getEffectiveBackend = getEffectiveBackend;
         this._getAvailableBackends = getAvailableBackends;
+        this._onRequestAvailability = onRequestAvailability;
         this._getActiveRuntimeInfo = getActiveRuntimeInfo;
         this._getClient = getClient;
         this._isExtensionAlive = isExtensionAlive;
@@ -42,6 +44,7 @@ export class ModelPickerController {
         this.container = null;
         this.chevronLabel = null;
         this._onToggle = null;
+        this._onSearchCreated = null;
         this.isOpen = false;
         this.query = '';
         this.page = 0;
@@ -66,7 +69,7 @@ export class ModelPickerController {
         return this._hasKey(key) ? (this._settings.get_strv(key) || []) : [];
     }
 
-    attachActors(containerBox, chevronLabel, {onToggle = null} = {}) {
+    attachActors(containerBox, chevronLabel, {onToggle = null, onSearchCreated = null} = {}) {
         if (this.container) this.dispose();
         this.container = containerBox;
         this._containerDestroyId = containerBox.connect('destroy', () => {
@@ -75,6 +78,7 @@ export class ModelPickerController {
         });
         this.chevronLabel = chevronLabel;
         this._onToggle = onToggle;
+        this._onSearchCreated = onSearchCreated;
     }
 
     _cancelSearchDebounce() {
@@ -114,6 +118,7 @@ export class ModelPickerController {
             this._onToggle?.(false);
             return;
         }
+        this._onRequestAvailability?.();
         this.populate();
         this.container.visible = true;
         this._onToggle?.(true);
@@ -329,6 +334,7 @@ export class ModelPickerController {
                 x_expand: true,
             });
             if (this.query) searchEntry.set_text(this.query);
+            this._onSearchCreated?.(searchEntry);
             const sct = searchEntry.clutter_text;
             sct.connect('text-changed', () => {
                 if (this.container !== container || !this.isOpen) return;
@@ -618,5 +624,6 @@ export class ModelPickerController {
         this.isOpen = false;
         if (wasOpen && notify) this._onToggle?.(false);
         this._onToggle = null;
+        this._onSearchCreated = null;
     }
 }

@@ -1,4 +1,5 @@
 import Clutter from 'gi://Clutter';
+import GLib from 'gi://GLib';
 import St from 'gi://St';
 import Pango from 'gi://Pango';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -231,6 +232,7 @@ export class ChatPanelView {
             y_expand: true,
         });
         this.wrapper.connect('destroy', () => {
+            this._cancelHistoryFrame();
             this._cancelPrependScrollTimer();
             this.cancelPendingWidthUpdates();
             this._slashItemButtons = [];
@@ -430,51 +432,26 @@ export class ChatPanelView {
             y_align: Clutter.ActorAlign.CENTER,
         });
 
-        headerActions.add_child(this._createIconButton(
-            'mail-attachment-symbolic',
-            () => this._onAttachFileButton?.(),
-            'qc-tool-icon-btn',
-            '附加选中文件或本地路径引用'
-        ));
-
-        headerActions.add_child(this._createIconButton(
-            'edit-paste-symbolic',
-            () => this._onClipboardAsk(false),
-            'qc-tool-icon-btn',
-            '将剪贴板或选中日志作为独立附件引用（不覆盖草稿）'
-        ));
-
-        const newBtnContent = new St.BoxLayout({
-            orientation: H,
-            style_class: 'qc-new-btn-content',
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-        newBtnContent.add_child(new St.Icon({
-            icon_name: 'list-add-symbolic',
-            style_class: 'qc-symbolic-icon-sm',
-            y_align: Clutter.ActorAlign.CENTER,
-        }));
-        newBtnContent.add_child(new St.Label({
-            text: '新对话',
-            y_align: Clutter.ActorAlign.CENTER,
-        }));
-        this._newButton = new St.Button({
-            style_class: 'qc-button-subtle',
-            can_focus: true,
-            reactive: true,
-            track_hover: true,
-            accessible_name: '开启新对话',
-            child: newBtnContent,
-        });
-        this._newButton.connect('clicked', () => this._onNewSession());
-        headerActions.add_child(this._newButton);
-
-        this._sessionMenuBtn = this._createIconButton(
-            'view-more-symbolic',
-            () => this.toggleSessionMenu(),
-            'qc-tool-icon-btn',
-            '当前会话恢复、导出与清理菜单'
+        this._newButton = this._createIconButton(
+            'list-add-symbolic', () => this._onNewSession(), 'qc-tool-icon-btn', '开启新对话'
         );
+        headerActions.add_child(this._newButton);
+        this._sessionName = new St.Label({
+            style_class: 'qc-mini-label', y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._sessionName.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+        const sessionLabel = new St.BoxLayout({orientation: H, style_class: 'qc-new-btn-content'});
+        sessionLabel.add_child(this._sessionName);
+        sessionLabel.add_child(new St.Icon({
+            icon_name: 'view-more-symbolic', style_class: 'qc-symbolic-icon-sm',
+            y_align: Clutter.ActorAlign.CENTER,
+        }));
+        this._sessionMenuBtn = new St.Button({
+            style_class: 'qc-button-subtle', child: sessionLabel,
+            reactive: true, can_focus: true, track_hover: true,
+        });
+        this._sessionMenuBtn.connect('clicked', () => this.toggleSessionMenu());
+        this._syncSessionName();
         headerActions.add_child(this._sessionMenuBtn);
         header.add_child(headerActions);
 
@@ -490,15 +467,10 @@ export class ChatPanelView {
         this.chatBox.add_child(pickerBox);
         this._modelPicker.attachActors(pickerBox, chevron, {
             onToggle: open => this._onModelPickerToggled(open),
+            onSearchCreated: entry => this._bindPickerSearch(entry),
         });
 
-        this._sessionMenuBox = new St.BoxLayout({
-            orientation: V,
-            style_class: 'qc-session-menu',
-            x_expand: true,
-            visible: false,
-        });
-        this.chatBox.add_child(this._sessionMenuBox);
+        this._buildSessionMenu();
 
         const scrollStack = new St.Widget({
             style_class: 'qc-scroll-stack',
@@ -557,7 +529,11 @@ export class ChatPanelView {
         const vadj = this._scrollAdjustment = this.scroll.vadjustment;
         if (vadj) {
             this._vadjValueSig = vadj.connect('notify::value', () => this._onScrollChanged());
-            this._vadjUpperSig = vadj.connect('notify::upper', () => this._onScrollChanged());
+            this._vadjUpperSig = vadj.connect('notify::upper', () => {
+                // Newly materialized history above the viewport isn't a user scroll.
+                if ((this._historyFrame || this._scrollIdleId) && !this.userScrolledUp && !this._prependScrollTimerId) return;
+                this._onScrollChanged();
+            });
         }
 
         this.buildEmptyState();
@@ -1046,17 +1022,64 @@ export class ChatPanelView {
         }
     }
 
+    _buildSessionMenu() {
+        this._sessionMenuBox = new St.BoxLayout({
+            orientation: V,
+            style_class: 'qc-session-menu',
+            x_expand: true,
+            visible: false,
+        });
+        // Attachments remain available even while the metadata scan is pending.
+        this._sessionMenuScroll = new St.ScrollView({
+            x_expand: true, y_expand: true, visible: false, overlay_scrollbars: true,
+            hscrollbar_policy: St.PolicyType.NEVER, vscrollbar_policy: St.PolicyType.AUTOMATIC,
+        });
+        const menuContent = new St.BoxLayout({orientation: V, x_expand: true});
+        const attachments = new St.BoxLayout({orientation: H, style_class: 'qc-session-actions'});
+        for (const [icon, label, action] of [
+            ['mail-attachment-symbolic', '引用文件', () => this._onAttachFileButton?.()],
+            ['edit-paste-symbolic', '引用剪贴板', () => this._onClipboardAsk(false)],
+        ]) {
+            const content = new St.BoxLayout({orientation: H, style_class: 'qc-new-btn-content'});
+            content.add_child(new St.Icon({icon_name: icon, style_class: 'qc-symbolic-icon-sm'}));
+            content.add_child(new St.Label({text: label}));
+            const button = new St.Button({child: content, style_class: 'qc-copy-btn',
+                accessible_name: label, reactive: true, can_focus: true, track_hover: true});
+            button.connect('clicked', () => {
+                this.toggleSessionMenu(false);
+                action();
+            });
+            attachments.add_child(button);
+        }
+        menuContent.add_child(attachments);
+        menuContent.add_child(this._sessionMenuBox);
+        this._sessionMenuScroll.set_child(menuContent);
+        this.chatBox.add_child(this._sessionMenuScroll);
+    }
+
+    _syncSessionName() {
+        if (!this._sessionName || !this._sessionMenuBtn) return;
+        const id = this._getSettingString?.('session-id', '')?.slice(0, 8);
+        const title = id ? '会话 ' + id : '新会话';
+        if (this._sessionName.text === title) return;
+        this._sessionName.text = title;
+        this._sessionMenuBtn.accessible_name = this._sessionName.text + '，附件、恢复、导出与清理';
+    }
+
     toggleSessionMenu(forceState = null) {
         if (!this._sessionMenuBox) return;
         const next = forceState !== null ? Boolean(forceState) : !this._sessionMenuBox.visible;
         this._sessionDeleteConfirming = false;
+        if (this._sessionMenuScroll) this._sessionMenuScroll.visible = next;
         if (next) {
             if (this._modelPicker?.isOpen) {
                 this._modelPicker.toggle(false);
             }
+            if (this._scrollStack) this._scrollStack.visible = false;
             this._sessionMenuBox.visible = true;
             this._onRefreshSessionMenuState?.();
         } else {
+            if (this._scrollStack) this._scrollStack.visible = !this._modelPicker?.isOpen;
             this._sessionMenuBox.visible = false;
             this._sessionMenuBox.destroy_all_children();
         }
@@ -1125,6 +1148,8 @@ export class ChatPanelView {
         prevBtn.reactive = Boolean(previousSessionId && !this._isBusy?.());
         primaryRow.add_child(prevBtn);
 
+        actionsCol.add_child(primaryRow);
+        const exportRow = new St.BoxLayout({orientation: H, style_class: 'qc-session-actions'});
         const exportBtn = createStButton(
             '⇩ 导出对话',
             () => {
@@ -1132,11 +1157,17 @@ export class ChatPanelView {
                 this._onExportSession?.();
             },
             'qc-copy-btn',
-            '导出当前对话为 Markdown 并复制到剪贴板'
+            '导出当前对话为 Markdown 文件'
         );
         exportBtn.reactive = messageCount > 0;
-        primaryRow.add_child(exportBtn);
-        actionsCol.add_child(primaryRow);
+        exportRow.add_child(exportBtn);
+        const copyBtn = createStButton('复制 Markdown', () => {
+            this.toggleSessionMenu(false);
+            this._onExportSession?.({copyOnly: true});
+        }, 'qc-copy-btn', '将当前对话复制到剪贴板，不写入文件');
+        copyBtn.reactive = messageCount > 0;
+        exportRow.add_child(copyBtn);
+        actionsCol.add_child(exportRow);
 
         const secondaryRow = new St.BoxLayout({
             orientation: H,
@@ -1219,7 +1250,7 @@ export class ChatPanelView {
                     this._onDeleteCurrentSession?.();
                 },
                 'qc-copy-btn qc-danger-btn',
-                '确认永久删除当前会话磁盘记录'
+                '将当前会话移至系统回收站'
             ));
             confirmRow.add_child(createStButton(
                 '取消',
@@ -1317,7 +1348,7 @@ export class ChatPanelView {
                     this._onApproveRetentionCleanup?.(ids);
                 },
                 'qc-copy-btn qc-danger-btn',
-                '经您明确同意后清理超出保留范围的旧会话'
+                '将超出保留范围的旧会话移至系统回收站'
             ));
             cleanupCol.add_child(cleanupActions);
             this._sessionMenuBox.add_child(cleanupCol);
@@ -1448,13 +1479,13 @@ export class ChatPanelView {
         this._syncScrollChildWidth(this._approvalScroll, this.approvalSlot, '_lastApprovalWidth');
     }
 
-    applyDimensions({shared = false} = {}) {
+    applyDimensions({shared = false, width = this._getSettingInt('panel-width', 460),
+        height = this._getSettingInt('panel-height', 380)} = {}) {
         if (!this.wrapper || !this.chatBox || !this.scroll) return;
-        const width = this._getSettingInt('panel-width', 460);
-        const height = this._getSettingInt('panel-height', 380);
         this.wrapper.set_width(shared ? -1 : width);
         this.chatBox.set_width(shared ? -1 : Math.max(300, width - 16));
         this.scroll.set_height(shared ? -1 : height);
+        this._sessionMenuScroll?.set_height(shared ? -1 : height);
         const initialInnerWidth = Math.max(240, width - 24);
         if (this._lastMessagesWidth === 0 && this.messagesBox) {
             this.messagesBox.set_width(initialInnerWidth);
@@ -1479,16 +1510,20 @@ export class ChatPanelView {
 
         if (this.lastAiBadgeState === nextState) return;
         this.lastAiBadgeState = nextState;
+        if (this._aiTab) {
+            const status = {pending: '等待审批', busy: '正在生成', unread: '有未读回答'}[nextState];
+            this._aiTab.accessible_name = status ? `随问，${status}` : '聚焦随问输入框';
+        }
 
         for (const cls of ['qc-ai-dot-busy', 'qc-ai-dot-pending', 'qc-ai-dot-unread']) {
             this._aiBadge.remove_style_class_name(cls);
         }
         if (nextState === 'pending') {
-            this._aiBadge.text = '!';
+            this._aiBadge.text = '待审批';
             this._aiBadge.add_style_class_name('qc-ai-dot-pending');
             this._aiBadge.visible = true;
         } else if (nextState === 'busy') {
-            this._aiBadge.text = '●';
+            this._aiBadge.text = '○';
             this._aiBadge.add_style_class_name('qc-ai-dot-busy');
             this._aiBadge.visible = true;
         } else if (nextState === 'unread') {
@@ -1501,6 +1536,8 @@ export class ChatPanelView {
     }
 
     setBusyVisual(busy) {
+        this._syncSessionName();
+        if (!busy && this._loadMoreBtn) this.syncHistoryWindowButtons();
         if (this._sendButton) this._sendButton.visible = !busy;
         if (this._stopButton) this._stopButton.visible = busy;
         if (this._newButton) this._newButton.reactive = !busy;
@@ -1576,6 +1613,8 @@ export class ChatPanelView {
     }
 
     hideChatWork() {
+        this._cancelHistoryFrame();
+        this._cancelPrependScrollTimer();
         this.syncStatusPulse({visible: false});
         if (this._scrollIdleId) {
             this._clearTimer(this._scrollIdleId);
@@ -1614,10 +1653,12 @@ export class ChatPanelView {
         if (full) this.rerenderAllMessages();
         else {
             for (const card of this.mountedCards) {
+                if (card.historyBodyPending) continue;
                 if (card.dirty?.text || card.dirty?.thinking || card.dirty?.tools || card.dirty?.toolsUrgent) {
                     card.flushRender?.(false);
                 }
             }
+            this._drainHistoryBodies();
         }
         this.scrollBottom(false);
     }
@@ -1633,9 +1674,25 @@ export class ChatPanelView {
         this.updateJumpBottomVisibility();
     }
 
+    _bindPickerSearch(entry) {
+        this._pickerSearch = entry;
+        entry.connect('destroy', () => {
+            if (this._pickerSearch === entry) this._pickerSearch = null;
+        });
+        connectEntryShortcuts(entry.clutter_text, event => {
+            const key = event.get_key_symbol();
+            const ctrlK = key === Clutter.KEY_k && (event.get_state() & Clutter.ModifierType.CONTROL_MASK);
+            if (key !== Clutter.KEY_Escape && !ctrlK) return Clutter.EVENT_PROPAGATE;
+            this._modelPicker.toggle(false);
+            this.entry?.grab_key_focus();
+            return Clutter.EVENT_STOP;
+        });
+    }
+
     _onModelPickerToggled(open) {
+        if (open) this._pickerSearch?.grab_key_focus();
         if (this._scrollStack) {
-            this._scrollStack.visible = !open;
+            this._scrollStack.visible = !open && !this.isSessionMenuOpen;
         }
         this.updateJumpBottomVisibility();
     }
@@ -1811,6 +1868,7 @@ export class ChatPanelView {
     _mountHistoryMessageCard(msg, {insertIndex = undefined} = {}) {
         return this.addMessage(msg.role, msg.displayText || msg.text, {
             rawPromptText: msg.text,
+            deferHistoryBody: true,
             animate: false,
             thinking: msg.thinking || '',
             insertIndex,
@@ -1862,6 +1920,7 @@ export class ChatPanelView {
 
         const mounted = initialSlice.map(msg => this._mountHistoryMessageCard(msg));
         this.historyWindow.registerMountedInitialCards(mounted);
+        this._drainHistoryBodies();
         this.syncHistoryWindowButtons();
     }
 
@@ -1929,19 +1988,20 @@ export class ChatPanelView {
             this.historyWindow.externalArchivedCount > 0 &&
             typeof this._onLoadOlderArchivePage === 'function'
         ) {
-            this._archivePageLoading = true;
+            const request = this._archivePageLoading = {};
             try {
                 const archivePage = await this._onLoadOlderArchivePage(DEFAULT_HISTORY_PAGE_SIZE);
                 if (mountGen !== this._historyMountGen || !this.historyWindow || !this.messagesBox) return;
                 if (archivePage && Array.isArray(archivePage.messages)) {
                     this.historyWindow.prependArchivedMessages(archivePage.messages, {
-                        remainingExternalCount: Number(archivePage.olderRemainingCount ?? 0),
+                        remainingOlderCount: archivePage.remainingOlderCount ?? archivePage.olderRemainingCount ?? null,
+                        nextBeforeArchiveOffset: archivePage.nextBeforeArchiveOffset ?? null,
                     });
                 }
             } catch (_) {
-                // Keep UI responsive even if archive read fails
+                if (mountGen === this._historyMountGen) this.setStatusIndicator('error', '归档读取失败，请重试');
             } finally {
-                this._archivePageLoading = false;
+                if (this._archivePageLoading === request) this._archivePageLoading = false;
             }
         }
 
@@ -1964,6 +2024,11 @@ export class ChatPanelView {
         });
         if (!slice.length) {
             this.syncHistoryWindowButtons();
+            if (this._loadMoreBtn && this._getLiveCard?.() && this._isBusy?.()) {
+                const label = '当前回答结束后可继续加载';
+                if (this._loadMoreBtn.child) this._loadMoreBtn.child.text = label;
+                this._loadMoreBtn.accessible_name = label;
+            }
             return;
         }
 
@@ -1983,10 +2048,11 @@ export class ChatPanelView {
         this.syncHistoryWindowButtons();
         this.updateJumpBottomVisibility();
 
-        this._prependScrollTimerId = this._scheduleTimeout(20, () => {
+        let lastAdjustedValue = prevValue;
+        const restoreAnchor = () => {
             if (mountGen !== this._historyMountGen) return;
             this._prependScrollTimerId = 0;
-            if (!adj || !this.messagesBox) return;
+            if (!adj || !this.messagesBox || Math.abs(adj.value - lastAdjustedValue) > 1) return;
             let shiftPx = Math.max(0, adj.upper - prevUpper);
             try {
                 if (anchorBox && anchorBox.get_parent() === this.messagesBox) {
@@ -1998,11 +2064,16 @@ export class ChatPanelView {
             } catch (_) {}
             this._programmaticScroll = true;
             adj.value = Math.max(adj.lower, prevValue + shiftPx);
+            lastAdjustedValue = adj.value;
             this._programmaticScroll = false;
-        });
+            if (this._historyFrame) this._prependScrollTimerId = this._scheduleTimeout(20, restoreAnchor);
+        };
+        this._prependScrollTimerId = this._scheduleTimeout(20, restoreAnchor);
+        this._drainHistoryBodies();
     }
 
     restoreLatestHistoryWindow() {
+        this._cancelHistoryFrame();
         this._cancelPrependScrollTimer();
         if (!this.messagesBox || !this.historyWindow) return;
         const all = [...this.historyWindow.allMessages];
@@ -2030,7 +2101,10 @@ export class ChatPanelView {
         }
 
         if (!liveCard) {
-            const {initialSlice} = this.historyWindow.reset(all, {externalArchivedCount: prevArchivedCount});
+            const {initialSlice} = this.historyWindow.reset(all, {
+                externalArchivedCount: prevArchivedCount,
+                nextBeforeArchiveOffset: this.historyWindow.nextBeforeArchiveOffset,
+            });
             const mounted = initialSlice.map(msg => this._mountHistoryMessageCard(msg));
             this.historyWindow.registerMountedInitialCards(mounted);
         } else {
@@ -2047,6 +2121,7 @@ export class ChatPanelView {
             this.historyWindow.registerMountedInitialCards([...mountedBefore, liveCard]);
         }
 
+        this._drainHistoryBodies();
         this.syncHistoryWindowButtons();
         this.userScrolledUp = false;
         this.updateJumpBottomVisibility();
@@ -2054,6 +2129,7 @@ export class ChatPanelView {
     }
 
     clearMessages({buildEmpty = true} = {}) {
+        this._cancelHistoryFrame();
         this._cancelPrependScrollTimer();
         this.setMemoryReceipt();
         for (const c of this.mountedCards) {
@@ -2070,16 +2146,55 @@ export class ChatPanelView {
         if (buildEmpty) this.buildEmptyState();
     }
 
+    _cancelHistoryFrame() {
+        if (!this._historyFrame) return;
+        this._clearTimer(this._historyFrame.id);
+        this._historyFrame = null;
+        this.hasPendingBackgroundRender = true;
+    }
+
+    _drainHistoryBodies() {
+        if (this._historyFrame || this._releasedNonActorState) return;
+        // Re-read the window on every slice: evicted cards are never retained
+        // by a queued callback. Paint the newest visible conversation first.
+        const pending = this.mountedCards.filter(card => card.historyBodyPending);
+        if (!pending.length) return;
+        if (!this._isChatVisible()) {
+            this.hasPendingBackgroundRender = true;
+            return;
+        }
+        const started = GLib.get_monotonic_time?.() ?? 0;
+        for (let i = 0; i < 2 && pending.length; i++) {
+            const card = pending.pop();
+            card.historyBodyPending = false;
+            card.flushRender?.(true);
+            if ((GLib.get_monotonic_time?.() ?? 0) - started >= 4000) break;
+        }
+        if (!pending.length) return;
+        const frame = this._historyFrame = {};
+        frame.id = this._scheduleTimeout(16, () => {
+            if (this._historyFrame !== frame) return;
+            this._historyFrame = null;
+            this._drainHistoryBodies();
+            if (!this._prependScrollTimerId) this.scrollBottom(false);
+        });
+    }
+
     rerenderAllMessages() {
+        this._cancelHistoryFrame();
+        const live = this._getLiveCard?.();
         for (const card of this.mountedCards) {
             card.renderState = null;
-            card.flushRender?.(true);
+            if (card === live || card.dirty?.toolsUrgent) card.flushRender?.(true);
+            else card.historyBodyPending = true;
         }
+        this._drainHistoryBodies();
     }
 
     releaseNonActorState({disposeCards = false} = {}) {
         if (this._releasedNonActorState) return;
         this._releasedNonActorState = true;
+        this._cancelHistoryFrame();
         this._cancelPrependScrollTimer();
         this.cancelPendingWidthUpdates();
         if (this._scrollIdleId) this._clearTimer(this._scrollIdleId);
@@ -2131,6 +2246,7 @@ export class ChatPanelView {
         this._aiTab = this._aiBadge = null;
         this._reconnectButton = this._status = this._statusDot = this._statusBtn = this._modelSelection = null;
         this._sendButton = this._stopButton = this._newButton = this._sessionMenuBtn = null;
+        this._sessionName = this._sessionMenuScroll = this._pickerSearch = null;
         this._sessionMenuBox = this._editBanner = this._editBannerLabel = null;
         this._routeBanner = this._routeBannerLabel = this._currentRouteSuggestion = null;
         this._slashItemButtons = [];

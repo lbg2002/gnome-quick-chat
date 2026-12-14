@@ -527,6 +527,7 @@ export function evaluateSubprocessOutcome({
     exitCode = null,
     termSignal = null,
     sawDoneMarker = false,
+    incompleteOutput = false,
     turnError = '',
     fatalError = '',
     aborted = false,
@@ -586,6 +587,15 @@ export function evaluateSubprocessOutcome({
             aborted: false,
             interrupted: false,
             errorMessage: stderrSummary || `CLI 子进程异常退出（退出码 ${exitCode}）`,
+        };
+    }
+    if (exitCode !== 0 || incompleteOutput) {
+        return {
+            status: 'interrupted',
+            timedOut: false,
+            aborted: false,
+            interrupted: true,
+            errorMessage: exitCode !== 0 ? '无法确认 CLI 退出状态' : 'CLI 输出不完整，无法确认任务结果',
         };
     }
     if (!sawDoneMarker) {

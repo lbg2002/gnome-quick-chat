@@ -191,6 +191,9 @@ export function resolveBackendRuntime(config = {}) {
     });
 
     const effective = selection.effectiveBackend;
+    if (config.effectiveBackend && config.effectiveBackend !== effective) {
+        throw new Error('后端检测结果已改变，请重新连接');
+    }
     if (effective === 'unconfigured') {
         return {
             backend: 'unconfigured',
@@ -416,6 +419,9 @@ export async function resolveBackendRuntimeAsync(config = {}, {
     }
 
     const effective = selection.effectiveBackend;
+    if (config.effectiveBackend && config.effectiveBackend !== effective) {
+        throw new Error('后端检测结果已改变，请重新连接');
+    }
     if (effective === 'unconfigured') {
         return {
             backend: 'unconfigured',
@@ -778,7 +784,7 @@ export class BackendClient {
                 specialDirs: {},
                 timeouts: this._timeouts,
             });
-            if (result?.disposition === 'rejected_budget' || result?.disposition === 'cancelled') settle(false);
+            if (result?.disposition !== 'streaming') settle(false);
             if (!await outcome || !answer || job.cancelled) throw new Error('记忆模型未完成响应');
             return answer;
         } finally {
@@ -978,6 +984,28 @@ export class BackendClient {
         }
         const store = this._store;
         const adapter = this._adapter;
+        if (type === 'export_session') {
+            if (!store) throw new Error('当前会话尚未初始化');
+            // A fast session switch reuses this client. Pin the originating store
+            // before any await and never read the new store's identity or meta.
+            const sessionId = this._sessionId;
+            const includeRewound = Boolean(fields.includeRewound);
+            const format = fields.format === 'json' ? 'json' : 'markdown';
+            const copyOnly = fields.copyOnly === true;
+            const release = store.pinHistoryRead?.();
+            try {
+                await adapter?.ensureSessionLoaded?.(store, this._getSessionContextConfig());
+                const meta = {...store.meta};
+                const history = await store.loadFullLogicalHistory({includeRewound});
+                const options = {sessionId, format, includeRewound,
+                    rewoundMessages: history.rewoundMessages, archivedCount: history.archivedCount};
+                const {exportSessionFormatted, exportSessionToPrivateFileAsync} = await import('./core/sessionStore.js');
+                if (copyOnly) return {sessionId, content: exportSessionFormatted(history.messages, meta, options)};
+                return {sessionId, ...await exportSessionToPrivateFileAsync(history.messages, meta, options)};
+            } finally {
+                release?.();
+            }
+        }
         let promptPrep = null;
         if (type === 'prompt') {
             const cleanTurnId = String(fields.turnId || '').trim();
@@ -1094,7 +1122,8 @@ export class BackendClient {
             return this._store.loadArchivedHistoryPage({
                 beforeRevision: Number(fields.beforeRevision || 0),
                 beforeMessageId: String(fields.beforeMessageId || ''),
-                beforeArchiveOffset: Number.isInteger(fields.beforeArchiveOffset) ? fields.beforeArchiveOffset : null,
+                beforeArchiveOffset: Number.isInteger(fields.beforeArchiveOffset) ? fields.beforeArchiveOffset
+                    : (Number.isInteger(fields.beforeIndex) ? fields.beforeIndex : null),
                 limit: Number(fields.limit || 30),
                 includeRewound: Boolean(fields.includeRewound),
             });
@@ -1200,24 +1229,6 @@ export class BackendClient {
                 committedRevision: this._store.revision,
                 durableRevision: this._store.durableRevision,
             };
-        }
-        if (type === 'export_session') {
-            const {exportSessionToPrivateFileAsync} = await import('./core/sessionStore.js');
-            const includeRewound = Boolean(fields.includeRewound);
-            const fullHistory = this._store
-                ? await this._store.loadFullLogicalHistory({includeRewound})
-                : {messages: [], archivedCount: 0, rewoundMessages: []};
-            return exportSessionToPrivateFileAsync(
-                fullHistory.messages,
-                this._store?.meta || {},
-                {
-                    sessionId: this._sessionId,
-                    format: fields.format === 'json' ? 'json' : 'markdown',
-                    includeRewound,
-                    rewoundMessages: fullHistory.rewoundMessages,
-                    archivedCount: fullHistory.archivedCount,
-                }
-            );
         }
         if (type === 'revoke_scopes') {
             this.revokeApprovedScopes();
@@ -1361,6 +1372,24 @@ export class BackendClient {
                     timeouts: this._timeouts,
                 });
                 return response;
+            } catch (error) {
+                const active = this._turns?.activeTurn;
+                if (turnMeta.dispatched) {
+                    store?.clearRemoteSessionId('dispatch_interrupted');
+                    if (active?.id && active.id === turnMeta.turnId) {
+                        this._turns.finalizeTurn(active, {
+                            status: 'interrupted',
+                            errorText: '请求已发送，但无法确认结果，请勿重复执行',
+                            onTerminateProcess: proc => terminateTurnProcess(active, proc),
+                        });
+                    }
+                    return {disposition: 'interrupted', turnId: turnMeta.turnId};
+                }
+                if (active?.id && active.id === turnMeta.turnId) {
+                    this._turns.finalizeTurn(active, {status: 'failed', emitEvents: false,
+                        onCleanupTempFiles: files => files.forEach(removeFileQuietly)});
+                }
+                throw error;
             } finally {
                 if (job && this._memoryTurn === job &&
                     (!response || ['rejected_before_send', 'rejected_budget', 'cancelled', 'handled'].includes(response.disposition))) {

@@ -253,6 +253,8 @@ process.exit(0);
         });
         turn.killGraceMs = 60;
 
+        let confirmed = false;
+        let cleared = false;
         const startMs = Date.now();
         await spawnManagedCliTurn({
             backend: 'codex',
@@ -267,7 +269,13 @@ process.exit(0);
             specialDirs: {home: tmpDir},
             turns,
             turn,
-            store: null,
+            remoteId: 'prior',
+            store: {
+                appendMessage() {},
+                setRemoteSessionId() {},
+                confirmRemoteTurnSynced() { confirmed = true; },
+                clearRemoteSessionId() { cleared = true; },
+            },
             getSessionContextConfig: () => ({}),
             rawArgv: [process.execPath, forkLeakScript],
             timeouts: {
@@ -281,7 +289,9 @@ process.exit(0);
 
         const settled = await settledPromise;
         const elapsedMs = Date.now() - startMs;
-        assert.equal(settled.status, 'completed');
+        assert.equal(settled.status, 'interrupted', 'Forced drain must not claim complete output');
+        assert.equal(confirmed, false);
+        assert.equal(cleared, true);
         assert.equal(turn.text, '主进程已完成');
         assert.ok(elapsedMs < 2000, `Turn should settle promptly after leader exit (took ${elapsedMs}ms)`);
 

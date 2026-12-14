@@ -459,6 +459,40 @@ export class BackendRegistry {
         return writeStrv(this._settings, key, destinations);
     }
 
+    // Bind discovery and key lookup to one settings generation. Do not rebuild
+    // the config from live settings after the credential promise resolves.
+    async resolveRuntimeSnapshot({detect, loadKey, assertCurrent = () => {}}) {
+        const generation = this.generation;
+        const inputs = {
+            configuredBackend: this.getConfiguredBackend(),
+            zcodePath: readString(this._settings, 'zcode-path').trim(),
+            codexPath: readString(this._settings, 'codex-path').trim(),
+            dshPath: readString(this._settings, 'dsh-path').trim(),
+            openaiBaseUrl: readString(this._settings, 'openai-base-url').trim(),
+        };
+        const check = () => {
+            assertCurrent();
+            if (generation !== this.generation ||
+                inputs.openaiBaseUrl !== readString(this._settings, 'openai-base-url').trim()) {
+                throw new Error('连接配置已更改，请重新连接');
+            }
+        };
+        const selection = await detect({...inputs});
+        check();
+        const effective = selection?.effectiveBackend || 'unconfigured';
+        const config = this.buildRuntimeConfig(effective);
+        if (config.backend !== inputs.configuredBackend || config.openaiBaseUrl !== inputs.openaiBaseUrl ||
+            ['zcodePath', 'codexPath', 'dshPath'].some(key => config[key] !== inputs[key])) {
+            throw new Error('后端配置已更改，请重新连接');
+        }
+        if (effective === 'openai') {
+            const key = await loadKey(config.openaiBaseUrl);
+            check();
+            config.openaiApiKey = String(key || '').trim();
+        }
+        return config;
+    }
+
     buildRuntimeConfig(effectiveBackend, {apiKey = ''} = {}) {
         const profile = this.getBackendProfile(effectiveBackend);
         const configuredBackend = this.getConfiguredBackend();
