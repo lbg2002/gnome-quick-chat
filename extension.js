@@ -326,15 +326,32 @@ export default class QuickChat extends Extension {
             return;
         }
 
-        this._panel?.flushPendingBackgroundWork({isAiTabOpenAndVisible: true});
-        this._ensureClient();
-        this._clearTimer(this._focusEntryTimer);
+        this._queueChatOpen();
+    }
+
+    _queueChatOpen() {
+        // Menu signals and shortcut activation can run in the same dispatch.
+        if (this._focusEntryTimer || !this._isChatVisible()) return;
+        const panel = this._panel;
+        const life = this._lifecycleGeneration;
+        const current = () => this._isSessionUnlockedAndAlive(life) &&
+            panel === this._panel && this._isChatVisible();
+        console.debug('[quick-chat] open queued');
         this._focusEntryTimer = this._scheduleTimeout(40, () => {
             this._focusEntryTimer = 0;
-            if (this._isSessionUnlockedAndAlive(lifeGen) && this._isChatVisible() &&
-                !this._modelPicker?.isOpen && !this._panel?.isSessionMenuOpen && !this._panel?.isFileAttachBarOpen) {
-                this._panel?.entry?.grab_key_focus();
+            if (!current()) return;
+            console.debug('[quick-chat] open render');
+            panel.flushPendingBackgroundWork({isAiTabOpenAndVisible: true});
+            if (!current()) return;
+            const focus = global.stage.get_key_focus();
+            if (!this._modelPicker?.isOpen && !panel.isSessionMenuOpen &&
+                !panel.isFileAttachBarOpen && panel.entry?.mapped &&
+                (!focus || (focus !== panel.entry && !panel.entry.contains(focus)))) {
+                panel.entry.grab_key_focus();
             }
+            if (!current()) return;
+            console.debug('[quick-chat] open connect');
+            this._ensureClient();
         });
     }
 
@@ -617,11 +634,6 @@ export default class QuickChat extends Extension {
             menu.open(true);
         }
         this._showChat();
-        this._scheduleTimeout(50, () => {
-            if (this._isSessionUnlockedAndAlive() && this._tab === 'ai') {
-                this._panel?.entry?.grab_key_focus();
-            }
-        });
     }
 
     _refreshAttachmentBarUi() {
@@ -1220,11 +1232,7 @@ export default class QuickChat extends Extension {
         this._panel.selectTab('ai');
         this._panel.syncStatusPulse?.();
 
-        this._panel.flushPendingBackgroundWork({isAiTabOpenAndVisible: this._isChatVisible()});
-        if (connect) {
-            this._ensureClient();
-            if (this._isChatVisible()) this._panel.entry?.grab_key_focus();
-        }
+        if (connect) this._queueChatOpen();
     }
 
     _setSessionId(sessionId) {
@@ -1322,6 +1330,7 @@ export default class QuickChat extends Extension {
     }
 
     _onClientStateReady({state, messages, config}) {
+        console.debug('[quick-chat] client ready');
         this._live = null;
         this._panel?.renderInitialHistory(
             detailedMessages(messages),
@@ -2732,11 +2741,6 @@ export default class QuickChat extends Extension {
                 }
             }
             this._panel?.scrollBottom(true, true);
-            this._scheduleTimeout(40, () => {
-                if (this._isSessionUnlockedAndAlive(lifeGen)) {
-                    this._panel?.entry?.grab_key_focus();
-                }
-            });
         }
     }
 

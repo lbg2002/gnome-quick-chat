@@ -190,6 +190,7 @@ export class ChatPanelView {
         this._scrollAllocSig = 0;
         this._lastMessagesWidth = 0;
         this._pendingWidthUpdates = new Map();
+        this._widthBursts = new Map();
         this._approvalScroll = null;
         this._approvalAllocSig = 0;
         this._lastApprovalWidth = 0;
@@ -1430,6 +1431,7 @@ export class ChatPanelView {
     cancelPendingWidthUpdates() {
         for (const {id} of this._pendingWidthUpdates.values()) this._clearTimer(id);
         this._pendingWidthUpdates.clear();
+        this._widthBursts.clear();
     }
 
     _syncScrollChildWidth(scrollActor, childActor, lastWidthKey) {
@@ -1455,6 +1457,20 @@ export class ChatPanelView {
             this._pendingWidthUpdates.delete(lastWidthKey);
             const w = update.width;
             if (w > 100 && Math.abs(w - this[lastWidthKey]) > 1) {
+                // A natural width change can trigger another allocation. Stop
+                // feeding a continuous resize burst until allocations settle.
+                const now = GLib.get_monotonic_time();
+                let burst = this._widthBursts.get(lastWidthKey);
+                if (!burst || now - burst.last > 250000) {
+                    burst = {last: now, count: 0};
+                    this._widthBursts.set(lastWidthKey, burst);
+                }
+                burst.last = now;
+                if (++burst.count > 6) {
+                    if (burst.count === 7)
+                        console.warn('[quick-chat] paused repeated width updates');
+                    return;
+                }
                 this[lastWidthKey] = w;
                 childActor.set_width(w);
             }
@@ -1613,6 +1629,7 @@ export class ChatPanelView {
     }
 
     hideChatWork() {
+        this.cancelPendingWidthUpdates();
         this._cancelHistoryFrame();
         this._cancelPrependScrollTimer();
         this.syncStatusPulse({visible: false});
