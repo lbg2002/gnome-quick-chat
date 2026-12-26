@@ -56,6 +56,7 @@ export function readReleaseInfo(data) {
     const assets = Array.isArray(data.assets) ? data.assets : [];
     return {
         version: tag.slice(1),
+        notes: typeof data.body === 'string' ? data.body.trim() : '',
         tag,
         pageUrl,
         zip: readAsset(assets, tag, RELEASE_ZIP_NAME, MAX_ARCHIVE_BYTES),

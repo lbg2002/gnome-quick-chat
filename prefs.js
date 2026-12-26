@@ -1472,8 +1472,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
         });
         window.add(aboutPage);
         const updateGroup = new Adw.PreferencesGroup({
-            title: 'Quick Chat · 随问',
-            description: '更新来自 lbg2002/gnome-quick-chat 的正式 GitHub Releases。仅在点击后检查或下载；不后台轮询。',
+            title: '软件更新',
         });
         aboutPage.add(updateGroup);
 
@@ -1518,20 +1517,6 @@ export default class QuickChatPreferences extends ExtensionPreferences {
         });
         updateStatus.add_suffix(checkBtn);
 
-        const updateInstallRow = new Adw.ActionRow({
-            title: '下载安装',
-            subtitle: '用户版可在此更新，系统版请使用 DEB',
-        });
-        updateGroup.add(updateInstallRow);
-        const installBtn = new Gtk.Button({
-            label: '下载并安装 ZIP',
-            valign: Gtk.Align.CENTER,
-            css_classes: ['qc-prefs-action'],
-            sensitive: false,
-        });
-        updateInstallRow.add_suffix(installBtn);
-        installBtn.visible = mode === 'user';
-
         const releaseRow = new Adw.ActionRow({
             title: 'GitHub 发布页面',
             subtitle: '查看版本说明、.deb 与 ZIP 文件、SHA256SUMS',
@@ -1555,7 +1540,6 @@ export default class QuickChatPreferences extends ExtensionPreferences {
             }
         });
 
-        let latestRelease = null;
         let updating = false;
         let releaseCancellable = null;
         window.connect('close-request', () => {
@@ -1566,8 +1550,6 @@ export default class QuickChatPreferences extends ExtensionPreferences {
         const setUpdateBusy = value => {
             updating = value;
             checkBtn.sensitive = !value;
-            installBtn.sensitive = !value && mode === 'user' &&
-                Boolean(latestRelease?.hasUpdate && latestRelease?.zip && latestRelease?.checksum);
         };
 
         checkBtn.connect('clicked', async () => {
@@ -1575,19 +1557,15 @@ export default class QuickChatPreferences extends ExtensionPreferences {
             try { releaseCancellable?.cancel(); } catch (_) {}
             releaseCancellable = new Gio.Cancellable();
             setUpdateBusy(true);
-            latestRelease = null;
             updateStatus.subtitle = '正在检查 GitHub 正式版本…';
             try {
                 const info = await checkGitHubRelease(currentVersion, {
                     cancellable: releaseCancellable,
                 });
                 if (releaseCancellable.is_cancelled()) return;
-                latestRelease = info;
-                const availability = info.hasUpdate ? '发现新版本' : '已经是最新正式版';
-                updateStatus.subtitle = `${availability}：v${info.version}`;
-                if (info.hasUpdate && (!info.zip || !info.checksum)) {
-                    updateStatus.subtitle += '（缺少经校验的 ZIP，请通过发布页安装）';
-                }
+                updateStatus.subtitle = info.hasUpdate
+                    ? `可更新至 v${info.version}` : '已是最新版本';
+                if (info.hasUpdate) showUpdate(info);
             } catch (err) {
                 if (!releaseCancellable.is_cancelled()) {
                     updateStatus.subtitle = `检查失败：${String(err?.message || err).slice(0, 180)}`;
@@ -1597,20 +1575,35 @@ export default class QuickChatPreferences extends ExtensionPreferences {
             }
         });
 
-        installBtn.connect('clicked', () => {
-            if (updating || !latestRelease?.hasUpdate || mode !== 'user') return;
-            const releaseToInstall = latestRelease;
+        const showUpdate = releaseToInstall => {
+            const canInstall = mode === 'user' && releaseToInstall.zip && releaseToInstall.checksum;
             const dlg = new Adw.AlertDialog({
-                heading: `安装 Quick Chat v${releaseToInstall.version}？`,
-                body: '从官方 GitHub Release 下载并校验 SHA-256，然后使用 GNOME 扩展管理器更新用户目录。不会清理历史或 API Key。GNOME Wayland 下完成后必须注销并重新登录，新版本才能真正生效。',
+                heading: `随问 v${releaseToInstall.version}`,
+                body: canInstall ? '更新后请注销并重新登录。'
+                    : mode === 'system' ? '请通过系统软件包管理器更新。' : '请前往发布页查看安装方式。',
+                body_use_markup: false,
             });
-            dlg.add_response('cancel', '取消');
-            dlg.add_response('install', '下载并安装');
+            const notes = new Gtk.ScrolledWindow({
+                hscrollbar_policy: Gtk.PolicyType.NEVER,
+                propagate_natural_height: true,
+                max_content_height: 260,
+                child: new Gtk.Label({
+                    label: releaseToInstall.notes || '此版本未提供更新说明。',
+                    wrap: true, wrap_mode: 2, xalign: 0, selectable: true,
+                }),
+            });
+            dlg.set_extra_child(notes);
+            dlg.add_response('cancel', '稍后');
+            dlg.add_response('install', canInstall ? '立即更新' : '查看发布页');
+            dlg.set_response_appearance('install', Adw.ResponseAppearance.SUGGESTED);
             dlg.set_default_response('cancel');
             dlg.set_close_response('cancel');
             dlg.connect('response', async (_dialog, response) => {
-                if (response !== 'install' || updating) return;
-                try { releaseCancellable?.cancel(); } catch (_) {}
+                if (response !== 'install' || updating || releaseCancellable.is_cancelled()) return;
+                if (!canInstall) {
+                    releaseBtn.emit('clicked');
+                    return;
+                }
                 releaseCancellable = new Gio.Cancellable();
                 setUpdateBusy(true);
                 updateStatus.subtitle = '正在下载、校验 ZIP 并安装…';
@@ -1631,7 +1624,7 @@ export default class QuickChatPreferences extends ExtensionPreferences {
                 }
             });
             dlg.present(window);
-        });
+        };
 
         // =====================================================================
         // State & Synchronization for Provider / Model / Backend Capabilities
