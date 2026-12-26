@@ -43,6 +43,15 @@ function readAsset(assets, tag, name, limit) {
     return {name, url, size};
 }
 
+function readDeb(assets, tag) {
+    const name = `gnome-shell-extension-quick-chat_${tag.slice(1)}_all.deb`;
+    const deb = readAsset(assets, tag, name, MAX_ARCHIVE_BYTES);
+    const asset = assets.find(a => a?.name === name);
+    if (!deb || asset.state !== 'uploaded' || !/^sha256:[a-f0-9]{64}$/.test(asset.digest))
+        return null;
+    return {...deb, sha256: asset.digest.slice(7)};
+}
+
 export function readReleaseInfo(data) {
     const tag = String(data?.tag_name || '');
     const version = parseSemver(tag);
@@ -61,10 +70,7 @@ export function readReleaseInfo(data) {
         pageUrl,
         zip: readAsset(assets, tag, RELEASE_ZIP_NAME, MAX_ARCHIVE_BYTES),
         checksum: readAsset(assets, tag, RELEASE_SUMS_NAME, 64 * 1024),
-        deb: assets.map(a => a?.name || '')
-            .filter(n => /^gnome-shell-extension-quick-chat_[0-9]+\.[0-9]+\.[0-9]+_all\.deb$/.test(n))
-            .map(n => readAsset(assets, tag, n, MAX_ARCHIVE_BYTES))
-            .find(Boolean) || null,
+        deb: readDeb(assets, tag),
     };
 }
 

@@ -1,3 +1,4 @@
+import {applyDebianUpdate} from '../core/debianUpdate.js';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Soup from 'gi://Soup?version=3.0';
@@ -116,7 +117,7 @@ function runInstallCommand(zipPath, cancellable) {
  */
 export async function installUserRelease(release, {currentVersion, cancellable = null} = {}) {
     if (getInstalledExtensionMode() !== 'user') {
-        throw new Error('当前为系统安装或混合安装；请通过发布页下载 .deb 更新，不允许覆盖系统托管文件');
+        throw new Error('安装方式已变化，不能用 ZIP 覆盖系统托管文件');
     }
     if (!release?.hasUpdate || compareVersions(release.version, currentVersion) <= 0) {
         throw new Error('没有可安装的新版本');
@@ -163,3 +164,47 @@ export async function installUserRelease(release, {currentVersion, cancellable =
 }
 
 export {RELEASE_PAGE};
+
+function runPackageCommand(argv, installing = false) {
+    return new Promise((resolve, reject) => {
+        const flags = Gio.SubprocessFlags.STDERR_SILENCE |
+            (installing ? Gio.SubprocessFlags.STDOUT_SILENCE : Gio.SubprocessFlags.STDOUT_PIPE);
+        const proc = Gio.Subprocess.new(argv, flags);
+        // Do not interrupt an active package transaction when preferences closes.
+        proc.communicate_utf8_async(null, null, (process, result) => {
+            try {
+                const [, stdout] = process.communicate_utf8_finish(result);
+                if (!process.get_successful()) {
+                    if (installing && process.get_if_exited() && process.get_exit_status() === 126)
+                        throw new Error('已取消系统授权');
+                    throw new Error(installing ? '系统安装未完成，请检查授权和软件包状态' : '无法核实系统软件包');
+                }
+                resolve((stdout || '').trim());
+            } catch (error) {
+                reject(error);
+            }
+        });
+    });
+}
+
+export async function installSystemRelease(release, {currentVersion, cancellable = null} = {}) {
+    const session = new Soup.Session({timeout: 60, user_agent: 'Quick Chat GNOME updater'});
+    const path = GLib.build_filenamev([getPrivateRuntimeDir(), `update-${GLib.uuid_string_random()}.deb`]);
+    try {
+        await applyDebianUpdate(release, currentVersion, {
+            systemOnly: () => getInstalledExtensionMode() === 'system',
+            download: asset => downloadTrustedBytes(asset.url, {cancellable, session, maxBytes: asset.size}),
+            checksum: bytes => GLib.compute_checksum_for_data(GLib.ChecksumType.SHA256, bytes).toLowerCase(),
+            stage: async bytes => {
+                await writePrivateFileAsync(path, bytes, cancellable);
+                return path;
+            },
+            command: runPackageCommand,
+            authorize: argv => runPackageCommand(argv, true),
+            checkCancelled: () => ensureNotCancelled(cancellable),
+        });
+    } finally {
+        session.abort();
+        removeFileQuietly(path);
+    }
+}

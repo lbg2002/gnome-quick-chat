@@ -72,6 +72,7 @@ import {
     checkGitHubRelease,
     getInstalledExtensionMode,
     installUserRelease,
+    installSystemRelease,
 } from './runtime/releaseUpdater.js';
 
 function makeResetButton(tooltip, onClick) {
@@ -1576,11 +1577,14 @@ export default class QuickChatPreferences extends ExtensionPreferences {
         });
 
         const showUpdate = releaseToInstall => {
-            const canInstall = mode === 'user' && releaseToInstall.zip && releaseToInstall.checksum;
+            const system = mode === 'system';
+            const canInstall = releaseToInstall.checksum &&
+                (system ? releaseToInstall.deb : mode === 'user' && releaseToInstall.zip);
             const dlg = new Adw.AlertDialog({
                 heading: `随问 v${releaseToInstall.version}`,
-                body: canInstall ? '更新后请注销并重新登录。'
-                    : mode === 'system' ? '请通过系统软件包管理器更新。' : '请前往发布页查看安装方式。',
+                body: canInstall
+                    ? (system ? '安装需要系统授权。' : '') + '更新后请注销并重新登录。'
+                    : '当前安装方式没有可验证的更新包。',
                 body_use_markup: false,
             });
             const notes = new Gtk.ScrolledWindow({
@@ -1606,14 +1610,15 @@ export default class QuickChatPreferences extends ExtensionPreferences {
                 }
                 releaseCancellable = new Gio.Cancellable();
                 setUpdateBusy(true);
-                updateStatus.subtitle = '正在下载、校验 ZIP 并安装…';
+                updateStatus.subtitle = system ? '正在校验系统包，请留意授权提示…' : '正在下载、校验 ZIP 并安装…';
                 try {
-                    await installUserRelease(releaseToInstall, {
+                    const install = system ? installSystemRelease : installUserRelease;
+                    await install(releaseToInstall, {
                         currentVersion,
                         cancellable: releaseCancellable,
                     });
                     if (!releaseCancellable.is_cancelled()) {
-                        updateStatus.subtitle = `✓ v${releaseToInstall.version} 已写入用户目录。请注销并重新登录后生效。`;
+                        updateStatus.subtitle = `✓ v${releaseToInstall.version} 已安装。请注销并重新登录后生效。`;
                     }
                 } catch (err) {
                     if (!releaseCancellable.is_cancelled()) {

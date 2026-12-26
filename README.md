@@ -222,7 +222,7 @@ GitHub Actions 每次提交到 `main` 都会构建可下载的安装包（在 Ac
 
 从 [GitHub Releases](https://github.com/lbg2002/gnome-quick-chat/releases) 下载正式版本。ZIP 和 DEB **二选一**：请不要同时保留用户级与系统级同一 UUID 的扩展（用户目录会覆盖系统目录）。安装后在 Wayland 桌面需要**注销并重新登录**，不能热替换当前 GNOME Shell 进程。
 
-**应用内检查更新**：打开 `⚙ 设置 → 关于与更新 → 检查更新`。用户级 ZIP 安装支持点击 **「下载并安装 ZIP」**，自动从官方 Release 下载 ZIP 和 `SHA256SUMS`、校验哈希，再调用 GNOME 扩展管理器；整个过程不需要自己的服务器，也不访问任何第三方更新源。若当前是 DEB 系统级安装，设置页只提供发布页面，请下载新 DEB 使用包管理器升级（不在扩展内请求 sudo 权限）。**不会在后台自动检查或安装更新。**
+**应用内检查更新**：打开 `⚙ 设置 → 关于与更新 → 检查更新`，查看版本说明后选择「稍后」或「立即更新」。用户级 ZIP 由 GNOME 扩展管理器安装。系统 DEB 同时核对发布摘要、SHA256SUMS 和包信息后，通过系统授权窗口调用 APT 安装。混合安装、未知安装位置和无法校验的发布不会自动安装。更新后请注销并重新登录。应用不会在启动时自动检查更新。
 
 开发者可本地构建：
 
@@ -308,7 +308,7 @@ gnome-extensions prefs quick-chat@lbg2002.github.io
 │   └── diagnosticsReport.js   # 白名单脱敏运行诊断快照与复制报告生成
 ├── runtime/                   # 独立进程组管理 (processManager / cliProcessRunner)、Soup 有界流与跨域重定向守卫 (httpStreamClient)、SSE 解析 (sseParser) 与系统密钥环 (secretStorage)
 ├── ui/                        # 原生 St/Clutter 视图组件 (chatPanel / messageCard / approvalCard / modelPicker / historyWindow / traceBar / turnComposer / statusHeader / quickActionsPopover)
-├── runtime/releaseUpdater.js  # 用户级 ZIP 下载安装、SHA-256 校验及更新权限边界
+├── runtime/releaseUpdater.js  # 用户级 ZIP 和系统 DEB 更新、SHA-256 校验及授权
 ├── scripts/build-packages.sh  # 统一 ZIP / DEB 打包，输出 SHA256SUMS
 ├── schemas/                   # GSettings XML Schema 定义（含旧版配置幂等迁移字段）
 ├── tests/                     # Node.js + GJS 生产路径自动化测试套件（132 项单测与假 CLI / 双源 HTTP / Gio 子进程集成测试）
